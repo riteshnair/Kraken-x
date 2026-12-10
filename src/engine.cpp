@@ -287,12 +287,18 @@ bool tile_decode() {
 // Whether the tiled dispatch may serve a PREFILL CHUNK. It could not while the
 // table kernel computed one activation row at a time: a chunk is a batch GEMM,
 // and the row-at-a-time form measured 55 tok/s against the per-expert path's 144
-// on Qwen3.5-35B-A3B. Off by default until the chunk form is measured above the
-// per-expert path; KRK_MOE_TILE_CHUNK=1 turns it on for that measurement.
+// on Qwen3.5-35B-A3B. The expert-major chunk kernel (moe_table.hpp) reads each
+// expert's weight once per chunk and FMA's it across the row tile, and on
+// Qwen4-35B (855-token prompt, chunk 128, 8 decode tokens, same binary) it is
+// the winner, so it is the default now:
+//   per-expert fallback    prefill 34.1 tok/s, 280 chunk-layers on the loop
+//   chunk dispatch         prefill 95.8 tok/s, 560 chunk-layers one launch each
+//   decode unchanged       25.1 -> 24.8 tok/s (noise)
+// KRK_MOE_TILE_CHUNK=0 restores the per-expert chunk path (the A/B arm).
 bool tile_chunk() {
     static const bool on = [] {
         const char *v = std::getenv("KRK_MOE_TILE_CHUNK");
-        return v && *v && std::string(v) != "0";
+        return !(v && *v && std::string(v) == "0");
     }();
     return on;
 }
