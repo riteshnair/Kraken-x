@@ -253,13 +253,17 @@ bool dev_plan() {
 // back, so the layer stops waiting for its own GPU work to retire. It engages
 // when the whole routed set is ADDRESSABLE from a kernel -- in VRAM, or in the
 // pinned host pool the kernel reads in place -- and the shape is one the kernel
-// expresses; anything else falls back to the host path and says why once. Opt-in because it keeps no host bits: the
-// router's softmax is the device's `expf`, and the drift it costs is measured in
-// docs/AUDIT-EXPERT-CACHE.md rather than assumed away.
+// expresses; anything else falls back to the host path and says why once.
+// DEFAULT ON since the Qwen4-35B measurement: 16 greedy tokens, same file,
+//   pinned WARM, per-expert promotions   14.2 tok/s (70.4 ms/step), 509 promotions
+//   pinned WARM + table published        19.9 tok/s (50.4 ms/step), 0 promotions
+// (1627 cells in VRAM, 8613 read in place from pinned host memory). KRK_DEV_PTR=0
+// keeps the host path; the publish conditions still gate it, so a model whose
+// routed set cannot be addressed falls back with the reason, unchanged.
 bool dev_ptr() {
     static const bool on = [] {
         const char *v = std::getenv("KRK_DEV_PTR");
-        return v && *v && std::string(v) != "0";
+        return !(v && *v && std::string(v) == "0");
     }();
     return on;
 }
@@ -12643,7 +12647,11 @@ bool Engine::moe_ffn(const LayerWeights &L, i32 layer, i32 n) {
             L.experts.down->n_dims == 3 &&
             // nemotron_h_moe has no ffn_gate_exps (gate == null): the geometry
             // contract lives on up/down alone, which every schema carries.
-            L.experts.up->type == L.experts.down->type &&
+            // The up/down TYPE equality the first hybrid version required is NOT
+            // a constraint of the host arm: qx_add_layer() takes the gate and
+            // down types separately, and Qwen4's AD builds ship Q4_K gate/up
+            // with a different down type. Keeping the check made hybrid report
+            // '0 expert(s) on the host' on that file.
             static_cast<i64>(L.experts.up->ne[0]) == n_embd_ &&
             static_cast<i64>(L.experts.up->ne[1]) == L.experts.n_ff_exp &&
             static_cast<i64>(L.experts.down->ne[0]) == L.experts.n_ff_exp &&

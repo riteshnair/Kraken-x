@@ -265,7 +265,16 @@ inline size_t pinned_warm_prefix_bytes(size_t warm_bytes, size_t ram_installed) 
     // the ceiling and the corpus -- so this cap protects the rest of the
     // desktop, not the model.
     const size_t gib = static_cast<size_t>(1) << 30;
-    const size_t cap = (ram_installed / 4u) < 16 * gib ? ram_installed / 4u : 16 * gib;
+    // Headroom rule: pin what fits after 16 GiB is left for the desktop and the
+    // model's page cache, with an absolute 24 GiB ceiling. Measured on this
+    // host (47.9 GiB RAM, Qwen4-35B 19.5 GiB tier, 16 decode tokens):
+    //   pinned 12.3 GiB (RAM/4 cap)   11.1 tok/s, promotions 2.6 GB/s
+    //   pinned 19.5 GiB (whole tier)  13.7 tok/s, promotions 12.0 GB/s
+    // so the old quarter-of-RAM cap was leaving 23% of the step on the table.
+    const size_t headroom = 16 * gib;
+    size_t cap = ram_installed > headroom ? ram_installed - headroom
+                                          : ram_installed / 4u;
+    if (cap > 24 * gib) cap = 24 * gib;
     size_t want = warm_bytes < cap ? warm_bytes : cap;
     return want;
 }
