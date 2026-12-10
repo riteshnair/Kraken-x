@@ -942,10 +942,19 @@ public:
         }
         if (m) {
             ++expert_pool_.release_marks;
-        } else {
+        } else if (any_plain) {
             // Recover lifetime, not ownership: only base allocations live here.
             // The sync stands in for the mark -- after it no reader of any cell
             // in the burst is outstanding, so the cells may go back unmarked.
+            //
+            // ONLY when a cell actually lacked one. When every cell carries its
+            // own reader-done mark (`own[i]`, any_plain false) there is nothing
+            // to stand in for: each cell is queued with that mark and a reuse
+            // waits on that cell's own readers. The unconditional sync here was
+            // measured at 42,280 guard fallbacks in one 62 GB run -- every one a
+            // full hipDeviceSynchronize() at ~2.7 ms, i.e. 117-143 s spent in
+            // [stats] evict `releasing` for a lifetime that was already
+            // recorded (docs/RDNA2-TUNING.md, defect 6).
             KRK_HIP(hipDeviceSynchronize());
             ++expert_pool_.guard_fallbacks;
         }
