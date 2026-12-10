@@ -1765,7 +1765,7 @@ private:
     // The body both paths share: read block `l` out of `g`. `origin` names the
     // file in a refusal, so a sidecar that does not fit does not read as the
     // trunk being broken.
-    bool load_mtp_block_from(const Gguf &g, i32 l, const std::string &origin,
+    bool load_mtp_block_from(Gguf &g, i32 l, const std::string &origin,
                              std::string *err);
     // The `deepseek4-dspark` body: a nextn block whose attention is the
     // trunk's latent one. Split from load_mtp_block_from because it shares
@@ -1779,7 +1779,9 @@ private:
     // directory entries -- offset arithmetic, no copy. Returns false with the
     // offending tensor's name in `*err` when the geometry disagrees with the
     // trunk or with the head's own other tensors.
-    bool load_mtp_hf_block(Gguf &g, const std::string &origin, std::string *err);
+    bool load_mtp_hf_block(Gguf &g, const std::string &origin, std::string *err,
+                           const char *block_prefix = nullptr,
+                           const char *head_prefix = "mtp.");
     // Upload the nextn block, if the file has one. Called at the end of load()
     // and only when KRK_MTP_LOAD is set: it is ~855 MB of experts on a 35B-A3B
     // and nothing in the main stack reads it.

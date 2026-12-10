@@ -81,6 +81,11 @@ const Role kBlockRoles[] = {
     {"hc_ffn_inject",
      {"%shyper_connection_mixer.output_mix_inject_weight",
       "%shc_ffn_inject.weight", nullptr}},
+    // Qwen4's AD builds fuse the mixer and the inject into one tensor whose
+    // last `hc` rows are the inject (the trunk loader splits the same shape at
+    // `blk.<n>.hc_*_down_inject`). The split happens below, before geometry.
+    {"hc_attn_down_inject", {"%shc_attn_down_inject.weight", nullptr}},
+    {"hc_ffn_down_inject", {"%shc_ffn_down_inject.weight", nullptr}},
     {"attn_q", {"%sself_attn.q_proj.weight", "%sattn_q.weight", nullptr}},
     {"attn_k", {"%sself_attn.k_proj.weight", "%sattn_k.weight", nullptr}},
     {"attn_v", {"%sself_attn.v_proj.weight", "%sattn_v.weight", nullptr}},
@@ -111,22 +116,23 @@ const Role kBlockRoles[] = {
       nullptr}},
 };
 
-// Roles at the head's top level (`mtp.` with no layer prefix).
+// Roles at the head's top level (the head prefix: `mtp.` for the standalone
+// set, `blk.<n>.nextn.` for an in-file nextn block).
 const Role kHeadRoles[] = {
-    {"enorm", {"mtp.pre_fc_norm_embedding.weight", nullptr}},
-    {"hnorm", {"mtp.pre_fc_norm_hidden.weight", nullptr}},
-    {"eh_proj", {"mtp.eh_proj.weight", "mtp.layers.0.eh_proj.weight", nullptr}},
-    {"fc_embedding", {"mtp.fc_embedding.weight", nullptr}},
-    {"fc_hidden", {"mtp.fc_hidden.weight", nullptr}},
+    {"enorm", {"%spre_fc_norm_embedding.weight", "%senorm.weight", nullptr}},
+    {"hnorm", {"%spre_fc_norm_hidden.weight", "%shnorm.weight", nullptr}},
+    {"eh_proj", {"%seh_proj.weight", "%slayers.0.eh_proj.weight", nullptr}},
+    {"fc_embedding", {"%sfc_embedding.weight", nullptr}},
+    {"fc_hidden", {"%sfc_hidden.weight", nullptr}},
     {"hc_head_norm",
-     {"mtp.final_mix_norm_weight", "mtp.hc_head_norm.weight",
-      "mtp.hyper_connection_mixer.final_mix_norm_weight", nullptr}},
+     {"%sfinal_mix_norm_weight", "%shc_head_norm.weight",
+      "%shyper_connection_mixer.final_mix_norm_weight", nullptr}},
     {"hc_head_down",
-     {"mtp.final_mix_weight_down.weight", "mtp.hc_head_down.weight",
-      "mtp.hyper_connection_mixer.final_mix_weight_down.weight", nullptr}},
+     {"%sfinal_mix_weight_down.weight", "%shc_head_down.weight",
+      "%shyper_connection_mixer.final_mix_weight_down.weight", nullptr}},
     {"hc_head_up",
-     {"mtp.final_mix_weight_up.weight", "mtp.hc_head_up.weight",
-      "mtp.hyper_connection_mixer.final_mix_weight_up.weight", nullptr}},
+     {"%sfinal_mix_weight_up.weight", "%shc_head_up.weight",
+      "%shyper_connection_mixer.final_mix_weight_up.weight", nullptr}},
 };
 
 std::string fmt(const char *pat, const std::string &lp) {
@@ -157,34 +163,54 @@ const GgufTensor *pick_named(const Gguf &g, const char *const *names,
 }  // namespace
 
 bool Model::load_mtp_hf_block(Gguf &g, const std::string &origin,
-                              std::string *err) {
+                              std::string *err, const char *block_prefix,
+                              const char *head_prefix) {
     const auto fail = [&](const std::string &m) {
         if (err) *err = origin + ": " + m;
         return false;
     };
 
     // ---- the block's layer prefix ------------------------------------------
-    // `mtp.layers.<n>.` with the SMALLEST n, read from the tensors rather than
-    // assumed: one draft block is what every qwen4exp export ships, but a
-    // multi-block dump names them 0, 1, ... and picking the first in file order
-    // would be picking whatever the writer happened to emit first.
+    // Either the standalone `mtp.layers.<n>.` spelling (block_prefix == null)
+    // or an in-file nextn block, whose roles live under `blk.<n>.` and whose
+    // adapters live under `blk.<n>.nextn.`. The caller passes both because an
+    // in-file block is not one of the standalone head set's names.
     std::string lp = "mtp.layers.0.";
+    std::string hp = head_prefix && *head_prefix ? head_prefix : "mtp.";
     i32 best = -1;
-    for (const GgufTensor &t : g.tensors()) {
-        static const char kPre[] = "mtp.layers.";
-        if (t.name.rfind(kPre, 0) != 0) continue;
-        const size_t dot = t.name.find('.', sizeof(kPre) - 1);
-        if (dot == std::string::npos || dot == sizeof(kPre) - 1) continue;
-        i32 n = 0;
-        bool digits = true;
-        for (size_t i = sizeof(kPre) - 1; i < dot; i++) {
-            if (t.name[i] < '0' || t.name[i] > '9') { digits = false; break; }
-            n = n * 10 + (t.name[i] - '0');
+    if (block_prefix && *block_prefix) {
+        lp = block_prefix;
+        if (lp.back() != '.') lp.push_back('.');
+        // blk.<n>. -> n, so the expert cache sees the file's own layer index.
+        size_t a = lp.rfind('.', lp.size() - 2);
+        if (a != std::string::npos) {
+            i32 n = 0;
+            bool digits = false;
+            for (size_t i = a + 1; i + 1 < lp.size(); i++) {
+                const char c = lp[i];
+                if (c < '0' || c > '9') { digits = false; break; }
+                n = n * 10 + (c - '0');
+                digits = true;
+            }
+            if (digits) best = n;
         }
-        if (!digits) continue;
-        if (best < 0 || n < best) {
-            best = n;
-            lp = t.name.substr(0, dot + 1);
+    } else {
+        for (const GgufTensor &t : g.tensors()) {
+            static const char kPre[] = "mtp.layers.";
+            if (t.name.rfind(kPre, 0) != 0) continue;
+            const size_t dot = t.name.find('.', sizeof(kPre) - 1);
+            if (dot == std::string::npos || dot == sizeof(kPre) - 1) continue;
+            i32 n = 0;
+            bool digits = true;
+            for (size_t i = sizeof(kPre) - 1; i < dot; i++) {
+                if (t.name[i] < '0' || t.name[i] > '9') { digits = false; break; }
+                n = n * 10 + (t.name[i] - '0');
+            }
+            if (!digits) continue;
+            if (best < 0 || n < best) {
+                best = n;
+                lp = t.name.substr(0, dot + 1);
+            }
         }
     }
 
@@ -209,10 +235,10 @@ bool Model::load_mtp_hf_block(Gguf &g, const std::string &origin,
         }
         found.push_back({r.role, std::string()});
     };
-    // The block roles take the layer prefix; the head roles their own fixed
-    // spelling (their `%s` slots are unused, but resolve() still substitutes).
+    // The block roles take the layer prefix; the head roles their own prefix
+    // (`mtp.` for the standalone set, `blk.<n>.nextn.` for an in-file block).
     for (const Role &r : kBlockRoles) resolve(r, lp);
-    for (const Role &r : kHeadRoles) resolve(r, lp);
+    for (const Role &r : kHeadRoles) resolve(r, hp);
 
     const auto get = [&](const char *role) -> const GgufTensor * {
         for (const Found &f : found)
@@ -221,61 +247,98 @@ bool Model::load_mtp_hf_block(Gguf &g, const std::string &origin,
         return nullptr;
     };
 
-    // ---- the fused expert bank, split into two views -----------------------
+    // ---- the routed expert bank --------------------------------------------
+    // Two spellings of the same bank:
+    //   * fused `ffn_gate_up_exps` [n_embd, 2*n_ff_exp, n_expert], whose gate
+    //     and up are the two row halves of each expert plane;
+    //   * the separate `ffn_gate_exps` + `ffn_up_exps` pair the trunk itself
+    //     carries (the in-file qwen4 nextn block uses this one).
+    // Both end as vg/vu/dn, so the executor sees one bank shape.
     const GgufTensor *gu = pick_named(g, kGateUpNames, lp);
     const GgufTensor *dn = pick_named(g, kDownNames, lp);
-    if (!gu || !dn) {
-        return fail(std::string("the head has no routed expert bank (") +
-                    fmt(kGateUpNames[0], lp) + " and " + fmt(kDownNames[0], lp) +
-                    ") -- an MTP block whose MoE is missing drafts from its "
-                    "shared expert alone");
+    static const char *kGateOnly[] = {"%sffn_gate_exps.weight", nullptr};
+    static const char *kUpOnly[] = {"%sffn_up_exps.weight", nullptr};
+    const GgufTensor *sep_g = gu ? nullptr : pick_named(g, kGateOnly, lp);
+    const GgufTensor *sep_u = gu ? nullptr : pick_named(g, kUpOnly, lp);
+    i64 n_expert = 0, n_embd_t = 0, n_ff_exp = 0, plane = 0;
+    const GgufTensor *vg = nullptr;
+    const GgufTensor *vu = nullptr;
+    if (gu) {
+        if (!dn)
+            return fail(std::string("the head has a fused gate+up bank but no ") +
+                        fmt(kDownNames[0], lp));
+        // A routed bank is [n_embd, 2*n_ff_exp, n_expert]: dim0 is the
+        // contiguous inner dimension and dim1 the output rows, so the gate is
+        // rows [0, n_ff_exp) of every expert's plane and the up rows are the
+        // second half. `create_tensor_gate_up_exps` in llama.cpp fixes this
+        // order, and the unfused banks use the same one.
+        if (gu->n_dims != 3 || gu->ne[2] < 1)
+            return fail(gu->name + " is " + std::to_string(gu->n_dims) +
+                        "-D; a routed bank is [n_embd, 2*n_ff_exp, n_expert]");
+        n_expert = static_cast<i64>(gu->ne[2]);
+        n_embd_t = static_cast<i64>(gu->ne[0]);
+        plane = static_cast<i64>(gu->ne[1]);
+        if (plane % 2 != 0)
+            return fail(gu->name + " is " + std::to_string(plane) +
+                        " rows per expert; a fused gate+up bank is 2*n_ff_exp");
+        n_ff_exp = plane / 2;
+        if (dn->n_dims != 3 || static_cast<i64>(dn->ne[0]) != n_ff_exp ||
+            static_cast<i64>(dn->ne[1]) != n_embd_t ||
+            static_cast<i64>(dn->ne[2]) != n_expert)
+            return fail(dn->name +
+                        " does not match the fused bank: down_proj is [" +
+                        std::to_string(dn->ne[0]) + ", " +
+                        std::to_string(dn->ne[1]) + ", " +
+                        std::to_string(dn->ne[2]) + "] and the bank says [" +
+                        std::to_string(n_ff_exp) + " x " +
+                        std::to_string(n_embd_t) + " rows over " +
+                        std::to_string(n_expert) + " experts]");
+        // Two views: gate = rows [0, n_ff_exp), up = rows [n_ff_exp, 2*n_ff_exp).
+        // Both keep the source's plane stride, so expert e still lands on e.
+        // The names are COPIED before the directory grows: appending can
+        // reallocate `tensors_`, and `gu`/`dn` point into it.
+        const std::string gu_name = gu->name;
+        const std::string dn_name = dn->name;
+        const std::string gname = gu_name + ".gate_view";
+        const std::string uname = gu_name + ".up_view";
+        if (!g.add_expert_plane_slice(gname, gu_name, 0, n_ff_exp, n_embd_t) ||
+            !g.add_expert_plane_slice(uname, gu_name, n_ff_exp, n_ff_exp, n_embd_t))
+            return fail("could not split " + gu->name +
+                        " into gate/up plane views (rows per plane " +
+                        std::to_string(plane) + ")");
+        gu = g.tensor(gu_name);
+        dn = g.tensor(dn_name);
+        vg = g.tensor(gname);
+        vu = g.tensor(uname);
+        if (!gu || !dn || !vg || !vu)
+            return fail("the expert bank's plane views vanished from the directory");
+    } else {
+        if (!sep_g || !sep_u || !dn)
+            return fail(std::string("the head has no routed expert bank: neither ") +
+                        fmt(kGateUpNames[0], lp) + " nor the separate " +
+                        fmt(kGateOnly[0], lp) + " + " + fmt(kUpOnly[0], lp) +
+                        " pair is present");
+        if (sep_g->n_dims != 3 || sep_u->n_dims != 3 || dn->n_dims != 3)
+            return fail("a routed bank is 3-D [n_embd, n_ff_exp, n_expert]");
+        n_expert = static_cast<i64>(sep_g->ne[2]);
+        n_embd_t = static_cast<i64>(sep_g->ne[0]);
+        n_ff_exp = static_cast<i64>(sep_g->ne[1]);
+        if (static_cast<i64>(sep_u->ne[0]) != n_embd_t ||
+            static_cast<i64>(sep_u->ne[1]) != n_ff_exp ||
+            static_cast<i64>(sep_u->ne[2]) != n_expert)
+            return fail(sep_u->name + " does not mirror " + sep_g->name);
+        if (static_cast<i64>(dn->ne[0]) != n_ff_exp ||
+            static_cast<i64>(dn->ne[1]) != n_embd_t ||
+            static_cast<i64>(dn->ne[2]) != n_expert)
+            return fail(dn->name + " does not match the separate gate/up banks");
+        vg = sep_g;
+        vu = sep_u;
     }
-    // A routed bank is [n_embd, 2*n_ff_exp, n_expert]: dim0 is the contiguous
-    // inner dimension and dim1 the output rows, so the gate is rows
-    // [0, n_ff_exp) of every expert's plane and the up rows are the second
-    // half. `create_tensor_gate_up_exps` in llama.cpp fixes this order, and the
-    // unfused `ffn_gate_exps`/`ffn_up_exps` banks use the same one.
-    if (gu->n_dims != 3 || gu->ne[2] < 1)
-        return fail(gu->name + " is " + std::to_string(gu->n_dims) +
-                    "-D; a routed bank is [n_embd, 2*n_ff_exp, n_expert]");
-    const i64 n_expert = static_cast<i64>(gu->ne[2]);
-    const i64 n_embd_t = static_cast<i64>(gu->ne[0]);
-    const i64 plane = static_cast<i64>(gu->ne[1]);
-    if (plane % 2 != 0)
-        return fail(gu->name + " is " + std::to_string(plane) +
-                    " rows per expert; a fused gate+up bank is 2*n_ff_exp");
-    const i64 n_ff_exp = plane / 2;
-    if (dn->n_dims != 3 || static_cast<i64>(dn->ne[0]) != n_ff_exp ||
-        static_cast<i64>(dn->ne[1]) != n_embd_t ||
-        static_cast<i64>(dn->ne[2]) != n_expert)
-        return fail(dn->name +
-                    " does not match the fused bank: down_proj is [" +
-                    std::to_string(dn->ne[0]) + ", " + std::to_string(dn->ne[1]) +
-                    ", " + std::to_string(dn->ne[2]) + "] and the bank says [" +
-                    std::to_string(n_ff_exp) + " x " + std::to_string(n_embd_t) +
-                    " rows over " + std::to_string(n_expert) + " experts]");
-    // Two views: gate = rows [0, n_ff_exp), up = rows [n_ff_exp, 2*n_ff_exp).
-    // Both keep the source's plane stride, so expert e still lands on e.
-    //
-    // The names are COPIED before the directory grows: appending can reallocate
-    // `tensors_`, and `gu`/`dn` point into it.
-    const std::string gu_name = gu->name;
-    const std::string dn_name = dn->name;
-    const std::string gname = gu_name + ".gate_view";
-    const std::string uname = gu_name + ".up_view";
-    if (!g.add_expert_plane_slice(gname, gu_name, 0, n_ff_exp, n_embd_t) ||
-        !g.add_expert_plane_slice(uname, gu_name, n_ff_exp, n_ff_exp, n_embd_t))
-        return fail("could not split " + gu->name +
-                    " into gate/up plane views (rows per plane " +
-                    std::to_string(plane) + ")");
-    // From here on `gu`/`dn` are stale: add_expert_plane_slice appended to the
-    // directory vector. Re-resolve by name.
-    gu = g.tensor(gu_name);
-    dn = g.tensor(dn_name);
-    const GgufTensor *vg = g.tensor(gname);
-    const GgufTensor *vu = g.tensor(uname);
-    if (!gu || !dn || !vg || !vu)
-        return fail("the expert bank's plane views vanished from the directory");
+    if (n_expert <= 0 || n_ff_exp <= 0)
+        return fail("the routed bank has no experts");
+    if (n_embd_t != static_cast<i64>(cfg_.n_embd))
+        return fail("the routed bank is " + std::to_string(n_embd_t) +
+                    " wide and the trunk is " + std::to_string(cfg_.n_embd));
 
     // ---- required roles ----------------------------------------------------
     const struct {
@@ -287,11 +350,21 @@ bool Model::load_mtp_hf_block(Gguf &g, const std::string &origin,
         {"attn_k", "the key projection"},  {"attn_v", "the value projection"},
         {"attn_o", "the output projection"},
         {"hc_attn_down", "the attention hyper-connection mixer"},
+        {"hc_attn_up", "the attention hyper-connection mixer"},
         {"hc_ffn_down", "the FFN hyper-connection mixer"},
+        {"hc_ffn_up", "the FFN hyper-connection mixer"},
         {"shexp_up", "the shared expert"}, {"shexp_down", "the shared expert"},
     };
     for (const auto &r : required) {
         if (get(r.role)) continue;
+        // The AD builds fuse each mixer's down and inject into one tensor; the
+        // split below makes the down present, so accept the fused spelling here.
+        if (std::strcmp(r.role, "hc_attn_down") == 0 &&
+            get("hc_attn_down_inject"))
+            continue;
+        if (std::strcmp(r.role, "hc_ffn_down") == 0 &&
+            get("hc_ffn_down_inject"))
+            continue;
         return fail(std::string("the head has no ") + r.what + " (`" +
                     r.role + "`)");
     }
@@ -364,29 +437,40 @@ bool Model::load_mtp_hf_block(Gguf &g, const std::string &origin,
     m.eh_proj_split = split;
 
     // The mixers: down is [hc_dim, rank], up [rank, hc_dim], and the inject is a
-    // wide -> hc projection over the normalized lane stack, [hc_dim, hc]. It is
-    // NOT a per-lane scalar vector: the lane count is the projection's OUTPUT,
-    // and reading it as a 4-long vector makes the mixer read 128 rows out of a
-    // 4-element tensor (garbage lanes rather than an error, which is how this
-    // was found).
+    // One mixer's geometry. `down`/`inject` may be absent when the export fused
+    // them into `<mixer>_down_inject` [hc_dim, rank + n_lane]: rows [0, rank)
+    // are the down projection and the last n_lane rows are the inject. In that
+    // form the rank comes from the up projection, because the fused n_out
+    // carries the inject as well.
     const auto mixer_geom = [&](const char *down, const char *up,
-                                const char *inject) -> i32 {
+                                const char *inject,
+                                const char *fused) -> i32 {
         const GgufTensor *d = get(down);
         const GgufTensor *u = get(up);
-        if (static_cast<i64>(d->ne[0]) != hc_dim)
-            return -1;
-        const i64 rank = static_cast<i64>(d->ne[1]);
+        const GgufTensor *f = fused ? get(fused) : nullptr;
+        if (!u) return -4;
+        i64 rank = 0;
+        if (d) {
+            if (static_cast<i64>(d->ne[0]) != hc_dim) return -1;
+            rank = static_cast<i64>(d->ne[1]);
+            if (inject) {
+                const GgufTensor *j = get(inject);
+                if (j && static_cast<i64>(j->n_elements) != hc_dim * m.n_lane)
+                    return -3;
+            }
+        } else if (f) {
+            if (static_cast<i64>(f->ne[0]) != hc_dim) return -1;
+            if (static_cast<i64>(u->ne[0]) <= 0) return -2;
+            rank = static_cast<i64>(u->ne[0]);
+            if (static_cast<i64>(f->ne[1]) != rank + m.n_lane) return -5;
+        } else {
+            return -4;
+        }
         if (static_cast<i64>(u->ne[0]) != rank ||
             static_cast<i64>(u->ne[1]) != hc_dim)
             return -2;
-        if (inject) {
-            const GgufTensor *j = get(inject);
-            if (j && static_cast<i64>(j->n_elements) != hc_dim * m.n_lane)
-                return -3;
-        }
         return static_cast<i32>(rank);
     };
-    i32 rank = mixer_geom("hc_attn_down", "hc_attn_up", "hc_attn_inject");
     const auto why_mixer = [&](i32 r, const char *what) {
         if (r == -1)
             return fail(std::string("the ") + what + " mixer's down projection "
@@ -395,12 +479,23 @@ bool Model::load_mtp_hf_block(Gguf &g, const std::string &origin,
         if (r == -2)
             return fail(std::string("the ") + what + " mixer's up projection "
                         "does not mirror its down projection");
+        if (r == -5)
+            return fail(std::string("the ") + what +
+                        " mixer's fused down+inject is not [n_embd, rank + " +
+                        std::to_string(m.n_lane) + "]");
+        if (r == -4)
+            return fail(std::string("the ") + what +
+                        " mixer has no down projection (nor a fused "
+                        "down_inject tensor)");
         return fail(std::string("the ") + what + " mixer's inject is not [" +
                     std::to_string(hc_dim) + ", " + std::to_string(m.n_lane) +
                     "] -- it projects the lane stack onto one weight per lane");
     };
+    i32 rank = mixer_geom("hc_attn_down", "hc_attn_up", "hc_attn_inject",
+                          "hc_attn_down_inject");
     if (rank < 0) return why_mixer(rank, "attention");
-    const i32 rank_ffn = mixer_geom("hc_ffn_down", "hc_ffn_up", "hc_ffn_inject");
+    const i32 rank_ffn = mixer_geom("hc_ffn_down", "hc_ffn_up", "hc_ffn_inject",
+                                    "hc_ffn_down_inject");
     if (rank_ffn < 0) return why_mixer(rank_ffn, "FFN");
     if (rank_ffn != rank)
         return fail("the attention mixer is rank " + std::to_string(rank) +
@@ -408,7 +503,8 @@ bool Model::load_mtp_hf_block(Gguf &g, const std::string &origin,
                     " -- one block, one bottleneck");
     m.n_hc_rank = rank;
     if (get("hc_head_down")) {
-        const i32 rh = mixer_geom("hc_head_down", "hc_head_up", nullptr);
+        const i32 rh =
+            mixer_geom("hc_head_down", "hc_head_up", nullptr, nullptr);
         if (rh < 0)
             return fail("the head mixer (mtp.final_mix_*) does not mirror like "
                         "the other two");
@@ -550,15 +646,65 @@ bool Model::load_mtp_hf_block(Gguf &g, const std::string &origin,
         return true;
     };
     const auto load_mixer = [&](const char *dn_, const char *up,
-                                const char *inj, MtpBlock::HcMixer *dst) {
+                                const char *inj, const char *fused,
+                                MtpBlock::HcMixer *dst) {
         if (!ok) return;
-        ok = upload_q(get(dn_), &dst->down) && upload_q(get(up), &dst->up);
-        if (ok && inj) ok = upload_inject(get(inj), &dst->inject);
+        ok = upload_q(get(up), &dst->up);
+        if (!ok) return;
+        const GgufTensor *d = get(dn_);
+        if (d) {
+            ok = upload_q(d, &dst->down);
+            if (ok && inj) ok = upload_inject(get(inj), &dst->inject);
+            return;
+        }
+        const GgufTensor *f = fused ? get(fused) : nullptr;
+        if (!f) {
+            ok = false;
+            return;
+        }
+        // Rows [0, rank) are the down projection, the last n_lane rows are the
+        // inject. Both get their own allocation: Model::unload frees every
+        // device pointer it does not find inside the file mapping, so an
+        // interior view of one allocation would be a double free.
+        const i32 rank = static_cast<i32>(dst->up.n_in);
+        const size_t row =
+            dtype_row_bytes(f->type, static_cast<i64>(f->ne[0]));
+        void *dp = be_->alloc(static_cast<size_t>(rank) * row);
+        void *ip = m.n_lane > 0
+                       ? be_->alloc(static_cast<size_t>(m.n_lane) * row)
+                       : nullptr;
+        if (!dp || (m.n_lane > 0 && !ip)) {
+            if (dp) be_->release(dp);
+            if (ip) be_->release(ip);
+            ok = false;
+            return;
+        }
+        be_->upload(dp, f->data, static_cast<size_t>(rank) * row);
+        if (ip)
+            be_->upload(ip,
+                        static_cast<const u8 *>(f->data) +
+                            static_cast<size_t>(rank) * row,
+                        static_cast<size_t>(m.n_lane) * row);
+        dst->down.data = dp;
+        dst->down.type = f->type;
+        dst->down.n_in = static_cast<i64>(f->ne[0]);
+        dst->down.n_out = rank;
+        dst->down.gs = 1.0f;
+        if (ip) {
+            dst->inject.data = ip;
+            dst->inject.type = f->type;
+            dst->inject.n_in = static_cast<i64>(f->ne[0]);
+            dst->inject.n_out = m.n_lane;
+            dst->inject.gs = 1.0f;
+        }
+        m.bytes += static_cast<size_t>(rank + (ip ? m.n_lane : 0)) * row;
     };
-    load_mixer("hc_attn_down", "hc_attn_up", "hc_attn_inject", &m.hc_attn);
-    load_mixer("hc_ffn_down", "hc_ffn_up", "hc_ffn_inject", &m.hc_ffn);
+    load_mixer("hc_attn_down", "hc_attn_up", "hc_attn_inject",
+               "hc_attn_down_inject", &m.hc_attn);
+    load_mixer("hc_ffn_down", "hc_ffn_up", "hc_ffn_inject",
+               "hc_ffn_down_inject", &m.hc_ffn);
     if (ok && get("hc_head_down"))
-        load_mixer("hc_head_down", "hc_head_up", nullptr, &m.hc_head);
+        load_mixer("hc_head_down", "hc_head_up", nullptr, nullptr, &m.hc_head);
     if (!ok)
         return fail("a weight upload was refused by the backend (allocation)");
 
@@ -582,6 +728,13 @@ bool Model::load_mtp_hf_block(Gguf &g, const std::string &origin,
     m.exps_gate = vg;
     m.exps_up = vu;
     m.exps_down = dn;
+    // The bank's bytes for the report: the fused tensor, or the three separate
+    // ones. `gu` is null on the separate path, and dereferencing it here is a
+    // load-time crash rather than a report.
+    const u64 bank_bytes =
+        gu ? gu->n_bytes
+           : (vg ? vg->n_bytes : 0) + (vu ? vu->n_bytes : 0) +
+                 (dn ? dn->n_bytes : 0);
     m.n_ff_shexp = m.shexp_up.present() ? static_cast<i32>(m.shexp_up.n_out)
                                         : 0;
     m.present = true;
@@ -593,7 +746,7 @@ bool Model::load_mtp_hf_block(Gguf &g, const std::string &origin,
              m.n_expert_used, m.n_ff_exp, m.index_dim,
              split ? "fc_embedding+fc_hidden" : "fused eh_proj",
              static_cast<f64>(m.bytes) / 1048576.0,
-             static_cast<long long>(gu->n_bytes) / 1048576LL);
+             static_cast<long long>(bank_bytes) / 1048576LL);
     return true;
 }
 

@@ -2936,7 +2936,8 @@ bool Engine::init(Backend *be, const EngineConfig &cfg, std::string *err) {
     // policy rather than thrashing a pin it cannot defend.
     // Only a routed block has anything to pin; a dense block's FFN is loaded
     // with the rest of the block and never pages.
-    if (mtp_spec_ && model_.mtp().present && model_.mtp().n_expert > 0) {
+    if ((mtp_spec_ || mtp_probe_) && model_.mtp().present &&
+        model_.mtp().n_expert > 0) {
         // Pinning the block's experts is a load-time cost that only exists when
         // speculation is on, so it needs its own row rather than hiding in the
         // wall clock.
@@ -5670,10 +5671,17 @@ static ExpertSource mtp_source(const MtpBlock &m) {
 // (more proposals per round, a cheaper target): it is a measured 33% cut of the
 // propose pass, and the cost is the target's, not correctness.
 bool Engine::mtp_pin_experts() {
-    static const bool wanted = [] {
+    // A block that cannot acquire its experts cannot draft: with the device
+    // pool full, the first prompt prime refused a routed expert and the whole
+    // --mtp-spec run exited. So the pin is REQUIRED whenever the block is
+    // asked for, and KRK_MTP_PIN only forces it for a run that has the block
+    // loaded without probing. The old A/B wash was measured on a host/model
+    // where the block's share was small; here the alternative is a refusal.
+    static const bool env_on = [] {
         const char *e = std::getenv("KRK_MTP_PIN");
         return e && e[0] == '1';
     }();
+    const bool wanted = env_on || mtp_probe_ || mtp_spec_;
     if (!wanted) return false;
     const MtpBlock &m = model_.mtp();
     std::string why;
@@ -6874,7 +6882,7 @@ bool Engine::generate_diffusion(const GenerateParams &p, GenerateResult *res,
     dp.mask_id = mc.diffuse_mask_id;
     // The EOS rule rides the file's own end-of-text ids, and only under greedy:
     // a sampled run keeps the sampler's answer rather than truncating on it.
-    dp.eos_id = p.sampler.greedy ? tok_.eos() : -1;
+    dp.eos_id = p.greedy() ? tok_.eos() : -1;
     // The reference forces EOS off at positions that must not end the sequence
     // (a block that still has unfilled positions before it). Same switch, same
     // reason: an early EOS in the middle of a denoised block truncates a
@@ -8334,7 +8342,7 @@ bool Engine::generate_speculative_head(const GenerateParams &p, GenerateResult *
         const char *e = std::getenv("KRK_SPEC_RS");
         return e && e[0] == '0' && e[1] == 0;
     }();
-    const bool sampled = !p.sampler.greedy && p.sampler.temp > 0.0f && !rs_disabled;
+    const bool sampled = !p.greedy() && p.sampler.temp > 0.0f && !rs_disabled;
 
     // ---- prompt prefill (the capture rides every forward) -----------------
     expert_phase(ExpertCache::PhasePrefill);
@@ -8925,11 +8933,20 @@ void Engine::mamba2_forward(const LayerWeights &L, i32 l, i32 n) {
     {
         const size_t rw = dtype_row_bytes(L.ssm_in.type, n_embd_);
         const u8 *w = static_cast<const u8 *>(L.ssm_in.data);
-        be_->gemm(ws_z_, xn, w, L.ssm_in.type, inner, n_embd_, n);
-        be_->gemm(ws_qkv_, xn, w + rw * static_cast<size_t>(inner),
-                  L.ssm_in.type, cdim, n_embd_, n);
-        be_->gemm(ws_beta_, xn, w + rw * static_cast<size_t>(inner + cdim),
-                  L.ssm_in.type, n_head, n_embd_, n);
+        // ONE launch over the three output-channel regions of the fused
+        // weight. They share `xn` and the contraction, and every output row is
+        // still gemv_kernel's exact per-row arithmetic, so this is
+        // bit-identical to the three calls it replaces. A prefill chunk
+        // (n > 1) falls back to the three-call loop in the backend, because a
+        // chunk wants the weight re-read once per chunk, not a concatenated
+        // grid.
+        const Backend::GemmPart parts[3] = {
+            {ws_z_, w, L.ssm_in.type, inner},
+            {ws_qkv_, w + rw * static_cast<size_t>(inner), L.ssm_in.type, cdim},
+            {ws_beta_, w + rw * static_cast<size_t>(inner + cdim),
+             L.ssm_in.type, n_head},
+        };
+        be_->gemm_multi(parts, 3, xn, n_embd_, n);
         // TEMP PROBE (remove): the three fused regions, before the conv.
         dump_row("m2.z", l, ws_z_, inner, n);
         dump_row("m2.xbc", l, ws_qkv_, cdim, n);
@@ -15036,7 +15053,7 @@ bool Engine::generate_speculative_dflash(const GenerateParams &p, GenerateResult
                              static_cast<size_t>(n_vocab_));
     // KRK_SPEC_RS state: the run's sampler chain applied per row, and the
     // uniforms of the accept/resample draws.
-    const bool rs = spec_rs_on() && !p.sampler.greedy && p.sampler.temp > 0.0f;
+    const bool rs = spec_rs_on() && !p.greedy() && p.sampler.temp > 0.0f;
     Rng rsrng;
     rsrng.seed(p.sampler.seed ^ 0xD1CEC0FFEEull);
     std::vector<i32> sids;
@@ -15560,13 +15577,20 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
     if (!comp_nblocks_.empty()) compressed_reset();
     if (moe_predict_enabled_) moe_predictor_.reset();
     moe_predict_ids_.clear();
-
+    // The Engram n-gram history is per-sequence state like the PLE conv
+    // history, and a second generate() on this engine must not hash the last
+    // prompt's tail into the new one. forward() appends to it; this is the
+    // reset that makes a fresh sequence actually fresh.
+    eng_hist_.clear();
+    // ---- first-call warmup ------------------------------------------------
     // One invisible forward, once per process, so the caller's first token
     // does not pay the cold pass. Measured in-process (--bench-repeats) on
     // Qwen4-35B: the same 55-token prompt prefilled at 60.6 tok/s first and
     // 80.3/80.1 on the repeats, and a 1-token prompt read 60 ms against a
-    // 41 ms decode step. Skipped for diffusion (it has no causal first pass
-    // to warm) and under KRK_NO_WARMUP=1 (the A/B arm).
+    // 41 ms decode step. Skipped for diffusion (it has no causal first pass to
+    // warm), under KRK_NO_WARMUP=1 (the A/B arm), and whenever an instrument
+    // or the expert scan is watching: the dummy token is a real forward and
+    // those consumers count rows.
     static const bool no_warmup = [] {
         const char *e = std::getenv("KRK_NO_WARMUP");
         return e && e[0] == '1';
@@ -15577,7 +15601,7 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
     // are part of the measurement. The warmup is a latency feature, so it stays
     // out of any run that is being traced.
     if (!warmed_ && !no_warmup && dump_path_.empty() && !trace_hash_on_ &&
-        !model_.cfg().diffusion) {
+        !expert_scan_ && !expert_track_ && !model_.cfg().diffusion) {
         warmed_ = true;
         const i32 dummy = n_vocab_ > 1 ? 1 : 0;
         if (forward(&dummy, 1, 0, true)) {
@@ -15588,6 +15612,7 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
             if (!comp_nblocks_.empty()) compressed_reset();
             if (moe_predict_enabled_) moe_predictor_.reset();
             moe_predict_ids_.clear();
+            eng_hist_.clear();
             if (ple_active_) {
                 ple_seq_.clear();
                 if (ple_state_ && ple_hist_ > 0)
@@ -15662,7 +15687,7 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
     // A hybrid target is allowed when its recurrent state could be snapshotted:
     // the round restores it and replays the accepted prefix, which is what the
     // delta rule cannot do through kv_rollback.
-    if (mtp_spec_ && p.sampler.greedy &&
+    if (mtp_spec_ && p.greedy() &&
         (!model_.is_recurrent() || mtp_rec_snap_ != nullptr)) {
         f64 prefill_ms = 0, decode_ms = 0;
         i64 decode_steps = 0;
@@ -15678,7 +15703,7 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
     // && temp > 0). Testing only the flag made `--temp 0 --mtp-spec` decode
     // without the block and print the "sampling runs without the block"
     // warning at temperature zero.
-    if (mtp_spec_ && !p.sampler.greedy && p.sampler.temp > 0.0f)
+    if (mtp_spec_ && !p.greedy() && p.sampler.temp > 0.0f)
         KRK_WARN("MTP speculation is greedy-only; sampling runs without the block");
     else if (mtp_spec_ && model_.is_recurrent() && !mtp_rec_snap_)
         KRK_WARN("MTP speculation needs a recurrent-state snapshot for this "
@@ -15688,7 +15713,7 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
     // model and no block inside the target. It is the one drafter that also
     // works under sampling -- its round verifies with the distribution-
     // preserving rule rather than a prefix match.
-    if (head_ && (p.sampler.greedy || p.sampler.temp > 0.0f)) {
+    if (head_ && (p.greedy() || p.sampler.temp > 0.0f)) {
         f64 prefill_ms = 0, decode_ms = 0;
         i64 decode_steps = 0;
         const bool ok = generate_speculative_head(p, res, ids, &prefill_ms,
@@ -15698,7 +15723,7 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
         res->decode_steps = decode_steps;
         return ok;
     }
-    if (head_ && !p.sampler.greedy && p.sampler.temp <= 0.0f) {
+    if (head_ && !p.greedy() && p.sampler.temp <= 0.0f) {
         KRK_WARN("the draft head was not used for this request: sampler.temp is "
                  "not positive, which is the greedy limit, and greedy with a head "
                  "is taken by the branch above");
@@ -15713,7 +15738,7 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
     // warning: that is not a misconfiguration, it is the ceiling.
     {
         const char *ng = std::getenv("KRK_NGRAM");
-        if (ng && ng[0] == '1' && p.sampler.greedy &&
+        if (ng && ng[0] == '1' && p.greedy() &&
             !(model_.is_recurrent() && !model_.has_lfm_conv())) {
             f64 prefill_ms = 0, decode_ms = 0;
             i64 decode_steps = 0;
@@ -15733,7 +15758,7 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
     // Greedy-only fast path: with a draft loaded and argmax sampling requested,
     // speculative decoding produces bit-identical output to the plain loop, so
     // there is nothing to choose between them — take the faster one.
-    if ((draft_ || dflash_) && p.sampler.greedy && !model_.is_recurrent()) {
+    if ((draft_ || dflash_) && p.greedy() && !model_.is_recurrent()) {
         f64 prefill_ms = 0, decode_ms = 0;
         i64 decode_steps = 0;
         const bool ok = dflash_
@@ -15746,7 +15771,7 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
         res->decode_steps = decode_steps;
         return ok;
     }
-    if (dflash_ && !p.sampler.greedy && p.sampler.temp > 0.0f && spec_rs_on()) {
+    if (dflash_ && !p.greedy() && p.sampler.temp > 0.0f && spec_rs_on()) {
         // KRK_SPEC_RS=1: the dflash loop's rejection-sampling verifier takes
         // sampling runs too -- proposals sampled, verified by probability
         // ratio, resampled on rejection.
@@ -15759,7 +15784,7 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
         res->decode_steps = decode_steps;
         return ok;
     }
-    if ((draft_ || dflash_) && !p.sampler.greedy) {
+    if ((draft_ || dflash_) && !p.greedy()) {
         KRK_WARN("speculative decoding is greedy-only; sampling runs without "
                  "the draft for this request");
     }
@@ -15768,7 +15793,7 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
     // Greedy decoding, and nothing that intends to read the host logits row
     // afterwards: the device top-k leaves the row in VRAM. --debug-topk dumps
     // that row, so it asks for the host copy and stays a faithful diff tool.
-    const bool device_topk = p.sampler.greedy && p.debug_topk <= 0 &&
+    const bool device_topk = p.greedy() && p.debug_topk <= 0 &&
                             !p.sample_host;
     expert_phase(ExpertCache::PhasePrefill);
     // Phase stamp: every span and kernel from here to the end of the prompt is

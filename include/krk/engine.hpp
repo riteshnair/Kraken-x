@@ -295,6 +295,12 @@ struct StreamSink {
 struct GenerateParams {
     std::string prompt;
     SampleParams sampler;
+    // Temperature 0 IS greedy, whether or not `--greedy` was passed (the CLI's
+    // own help says so). One predicate for every drafter selection and the
+    // device-topk path, because the two spellings disagreed: `--temp 0
+    // --mtp-spec` printed "greedy-only" and decoded without the block, and the
+    // same test at each site is how that happens twice.
+    bool greedy() const { return sampler.greedy || sampler.temp <= 0.0f; }
     i32 max_tokens = 256;
     std::vector<std::string> stop;
     StreamSink sink;

@@ -5429,7 +5429,7 @@ bool Model::load_mtp_block(std::string *err) {
     return load_mtp_block_from(gguf_, cfg_.n_layer, model_path_, err);
 }
 
-bool Model::load_mtp_block_from(const Gguf &g, i32 l, const std::string &origin,
+bool Model::load_mtp_block_from(Gguf &g, i32 l, const std::string &origin,
                                 std::string *err) {
     const auto key = [&](const char *suffix) {
         return std::string("blk.") + std::to_string(l) + suffix;
@@ -5504,36 +5504,20 @@ bool Model::load_mtp_block_from(const Gguf &g, i32 l, const std::string &origin,
         return false;
     }
     // A qwen4exp nextn block is a HYPER-CONNECTION head, not a llama block:
-    // its `nextn.hnorm` spans every lane (hc * n_embd) and its output is
-    // collapsed by `nextn.hc_head_*`. The body below is the llama-style one --
-    // it reads `enorm`/`hnorm` as one n_embd row each and `shared_head_norm`
-    // as one -- so a lane block loads with three MISSING adapters and still
-    // runs. Measured on Qwen4-35B-A3B (blk.40, hnorm = 8192 = 4 x 2048): the
-    // probe put the target's token at rank 43,265 under the draft and accepted
-    // 0 of 1. Refuse by name: the lane-stack body exists (load_mtp_hf_block /
-    // mtp_hf_block_forward) but is not wired to the in-file `<blk>.nextn.*`
-    // spelling, and a drafter that runs on absent weights is worse than none.
+    // its `nextn.hnorm` spans every lane and its output is collapsed by
+    // `nextn.hc_head_*`. Route it to the lane-stack loader (the same one the
+    // standalone `mtp.layers.*` head set uses) with the in-file spelling:
+    // block roles under `blk.<l>.`, head adapters under `blk.<l>.nextn.`.
+    //
+    // Measured before this route existed (Qwen4-35B-A3B blk.40, hnorm 8192 =
+    // 4 x 2048): the llama body ran the block on absent adapters and the
+    // probe put the target's token at rank 43,265 (0 of 1 accepted). The lane
+    // body is the one that reads the weights the file actually carries.
     if (const GgufTensor *hn = tensor(key(".nextn.hnorm.weight"))) {
-        const i64 hc_dim = static_cast<i64>(hn->n_elements);
-        if (hc_dim != static_cast<i64>(cfg_.n_embd)) {
-            if (err) {
-                *err = origin + ": nextn block " + std::to_string(l) + " has " +
-                       std::to_string(hc_dim) + "-wide hnorm (" +
-                       std::to_string(hc_dim / cfg_.n_embd) + " lanes x " +
-                       std::to_string(cfg_.n_embd) +
-                       "), the hyper-connection head shape. This loader runs "
-                       "the llama-style body, whose adapters are one " +
-                       std::to_string(cfg_.n_embd) + "-wide enorm/hnorm pair "
-                       "and a shared_head_norm; the file carries " +
-                       key(".nextn.enorm.weight") + ", " +
-                       key(".nextn.hnorm.weight") + " and " +
-                       key(".nextn.hc_head_norm.weight") + " instead. The "
-                       "lane-stack body (load_mtp_hf_block, "
-                       "mtp_hf_block_forward) exists for the standalone "
-                       "`mtp.layers.*` head set and is not wired to the "
-                       "in-file spelling yet.";
-            }
-            return false;
+        if (static_cast<i64>(hn->n_elements) != static_cast<i64>(cfg_.n_embd)) {
+            const std::string bp = "blk." + std::to_string(l) + ".";
+            const std::string hp = bp + "nextn.";
+            return load_mtp_hf_block(g, origin, err, bp.c_str(), hp.c_str());
         }
     }
     // GGUF ne[] is (in, out): attn_q's OUT is query+gate packed on the arches
