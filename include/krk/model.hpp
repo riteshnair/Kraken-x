@@ -1552,6 +1552,10 @@ public:
     void set_chat_template_override(std::string t) {
         chat_template_override_ = std::move(t);
     }
+    // An external Engram/PLE table (`--ple FILE`): set BEFORE load(). The path
+    // is opened as its own GGUF and its per_layer_token_embd.weight replaces the
+    // model's; an empty path keeps the table in the model file.
+    void set_ple_file(std::string p) { ple_path_ = std::move(p); }
     // The prism.hadamard plan for this file (inactive for everything else).
     const HadamardPlan &had() const { return had_; }
     // The +-1 sign vector for a folded input `width` wide, in the backend's
@@ -1743,6 +1747,11 @@ private:
     size_t stream_off_ = 0;      // ring write offset for the current layer
     i32 stream_layer_index_ = -1;
     Gguf gguf_;
+    // An external Engram/PLE table (`--ple FILE`): its own mapping, opened by
+    // load(), used instead of the model file's per_layer_token_embd.weight.
+    Gguf ple_gguf_;
+    std::string ple_path_;
+    bool ple_external_ = false;
     std::string chat_template_;
     std::string builtin_template_ = builtin_chat_template("", "");
     const char *builtin_name_ = kBuiltinDefault;

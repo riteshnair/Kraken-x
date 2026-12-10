@@ -2582,8 +2582,14 @@ bool Model::load(Backend &be, const std::string &path, std::string *err) {
                  static_cast<long long>(ple_model_proj.n_in));
     }
 
+    if (!ple_path_.empty()) {
+        if (!ple_gguf_.load(ple_path_, err)) return false;
+        ple_external_ = true;
+        KRK_INFO("ple: external table mapping %s", ple_path_.c_str());
+    }
     if (cfg_.ple) {
-        const GgufTensor *t = gguf_.tensor("per_layer_token_embd.weight");
+        const Gguf &pg = ple_external_ ? ple_gguf_ : gguf_;
+        const GgufTensor *t = pg.tensor("per_layer_token_embd.weight");
         if (!t) {
             if (err) *err = "per_layer_token_embd.weight is missing";
             return false;
@@ -3171,14 +3177,64 @@ bool Model::load(Backend &be, const std::string &path, std::string *err) {
                 L.ssm_d = upload_f32(blk_key("blk.%d.ssm_d", l));
                 L.ssm_norm = upload_f32(blk_key("blk.%d.ssm_norm.weight", l));
             } else {
-                L.wqkv = need(blk_key("blk.%d.attn_qkv.weight", l));
-                L.wqkv_gate = need(blk_key("blk.%d.attn_gate.weight", l));
+                L.wqkv = upload_weight(
+                    blk_key("blk.%d.attn_qkv.weight", l), true, &e);
+                L.wqkv_gate = upload_weight(
+                    blk_key("blk.%d.attn_gate.weight", l), true, &e);
+                // Newer qwen4exp conversions fuse the two: attn_qkv_gate is
+                // [cols, qkv_rows + gate_rows], gate last. Keep qkv as the base
+                // and give the gate its own allocation (unload frees interior
+                // pointers as if they were allocations).
+                if (!L.wqkv.present()) {
+                    QuantTensor f = upload_weight(
+                        blk_key("blk.%d.attn_qkv_gate.weight", l), true, &e);
+                    const i64 gate_rows = cfg_.ssm_inner_size;
+                    if (f.present() && gate_rows > 0 &&
+                        f.n_out > gate_rows) {
+                        const size_t rb = dtype_row_bytes(f.type, f.n_in);
+                        L.wqkv = f;
+                        L.wqkv.n_out = f.n_out - gate_rows;
+                        void *g = be_->alloc(static_cast<size_t>(gate_rows) * rb);
+                        if (g) {
+                            be_->copy_device(
+                                g, static_cast<u8 *>(f.data) +
+                                       static_cast<size_t>(L.wqkv.n_out) * rb,
+                                static_cast<size_t>(gate_rows) * rb);
+                            L.wqkv_gate = f;
+                            L.wqkv_gate.data = g;
+                            L.wqkv_gate.n_out = gate_rows;
+                        }
+                    }
+                }
                 L.ssm_conv1d = upload_conv1d(blk_key("blk.%d.ssm_conv1d.weight", l));
                 L.ssm_out = need(blk_key("blk.%d.ssm_out.weight", l));
                 L.ssm_dt = upload_f32(blk_key("blk.%d.ssm_dt.bias", l));
                 L.ssm_a = upload_f32(blk_key("blk.%d.ssm_a", l));
-                L.ssm_alpha = need(blk_key("blk.%d.ssm_alpha.weight", l));
-                L.ssm_beta = need(blk_key("blk.%d.ssm_beta.weight", l));
+                L.ssm_alpha = upload_weight(
+                    blk_key("blk.%d.ssm_alpha.weight", l), true, &e);
+                L.ssm_beta = upload_weight(
+                    blk_key("blk.%d.ssm_beta.weight", l), true, &e);
+                // ssm_beta_alpha fuses beta (first half) and alpha (second).
+                if (!L.ssm_beta.present() || !L.ssm_alpha.present()) {
+                    QuantTensor f = upload_weight(
+                        blk_key("blk.%d.ssm_beta_alpha.weight", l), true, &e);
+                    if (f.present() && f.n_out % 2 == 0) {
+                        const size_t rb = dtype_row_bytes(f.type, f.n_in);
+                        const i64 half = f.n_out / 2;
+                        L.ssm_beta = f;
+                        L.ssm_beta.n_out = half;
+                        void *a = be_->alloc(static_cast<size_t>(half) * rb);
+                        if (a) {
+                            be_->copy_device(
+                                a, static_cast<u8 *>(f.data) +
+                                       static_cast<size_t>(half) * rb,
+                                static_cast<size_t>(half) * rb);
+                            L.ssm_alpha = f;
+                            L.ssm_alpha.data = a;
+                            L.ssm_alpha.n_out = half;
+                        }
+                    }
+                }
                 L.ssm_norm = upload_f32(blk_key("blk.%d.ssm_norm.weight", l));
             }
         } else if (cfg_.mla) {
@@ -3994,13 +4050,63 @@ bool Model::load(Backend &be, const std::string &path, std::string *err) {
         // ---- qwen4exp: the two hyper-connection mixers ---------------------
         if (cfg_.hc && !cfg_.hc_sinkhorn) {
             L.hc_attn_norm = upload_f32(blk_key("blk.%d.hc_attn_norm.weight", l));
-            L.hc_attn_down = need(blk_key("blk.%d.hc_attn_down.weight", l));
+            L.hc_attn_down = upload_weight(
+                blk_key("blk.%d.hc_attn_down.weight", l), true, &e);
             L.hc_attn_up = need(blk_key("blk.%d.hc_attn_up.weight", l));
-            L.hc_attn_inject = need(blk_key("blk.%d.hc_attn_inject.weight", l));
+            L.hc_attn_inject = upload_weight(
+                blk_key("blk.%d.hc_attn_inject.weight", l), true, &e);
+            // Qwen4's AD builds fuse the mixer and the inject into
+            // hc_attn_down_inject [wide, low_rank + hc]: the first low_rank
+            // rows are the low-rank mixer, the last hc rows are the inject.
+            // Split the one uploaded tensor so the rest of the graph sees the
+            // same two weights it does for the separate-tensor variant.
+            if (!L.hc_attn_down.present()) {
+                QuantTensor f = upload_weight(
+                    blk_key("blk.%d.hc_attn_down_inject.weight", l), true, &e);
+                if (f.present() && f.n_out == cfg_.hc_low_rank + cfg_.hc_n) {
+                    const size_t rb = dtype_row_bytes(f.type, f.n_in);
+                    L.hc_attn_down = f;
+                    L.hc_attn_down.n_out = cfg_.hc_low_rank;
+                    // The inject rows get their own allocation: unload() frees
+                    // every device pointer it does not find inside the file
+                    // mapping, so an interior view would be a double free.
+                    void *inj = be_->alloc(static_cast<size_t>(cfg_.hc_n) * rb);
+                    if (inj) {
+                        be_->copy_device(inj,
+                                         static_cast<u8 *>(f.data) +
+                                             static_cast<size_t>(cfg_.hc_low_rank) * rb,
+                                         static_cast<size_t>(cfg_.hc_n) * rb);
+                        L.hc_attn_inject = f;
+                        L.hc_attn_inject.data = inj;
+                        L.hc_attn_inject.n_out = cfg_.hc_n;
+                    }
+                }
+            }
             L.hc_ffn_norm = upload_f32(blk_key("blk.%d.hc_ffn_norm.weight", l));
-            L.hc_ffn_down = need(blk_key("blk.%d.hc_ffn_down.weight", l));
+            L.hc_ffn_down = upload_weight(
+                blk_key("blk.%d.hc_ffn_down.weight", l), true, &e);
             L.hc_ffn_up = need(blk_key("blk.%d.hc_ffn_up.weight", l));
-            L.hc_ffn_inject = need(blk_key("blk.%d.hc_ffn_inject.weight", l));
+            L.hc_ffn_inject = upload_weight(
+                blk_key("blk.%d.hc_ffn_inject.weight", l), true, &e);
+            if (!L.hc_ffn_down.present()) {
+                QuantTensor f = upload_weight(
+                    blk_key("blk.%d.hc_ffn_down_inject.weight", l), true, &e);
+                if (f.present() && f.n_out == cfg_.hc_low_rank + cfg_.hc_n) {
+                    const size_t rb = dtype_row_bytes(f.type, f.n_in);
+                    L.hc_ffn_down = f;
+                    L.hc_ffn_down.n_out = cfg_.hc_low_rank;
+                    void *inj = be_->alloc(static_cast<size_t>(cfg_.hc_n) * rb);
+                    if (inj) {
+                        be_->copy_device(inj,
+                                         static_cast<u8 *>(f.data) +
+                                             static_cast<size_t>(cfg_.hc_low_rank) * rb,
+                                         static_cast<size_t>(cfg_.hc_n) * rb);
+                        L.hc_ffn_inject = f;
+                        L.hc_ffn_inject.data = inj;
+                        L.hc_ffn_inject.n_out = cfg_.hc_n;
+                    }
+                }
+            }
             const i64 wide = static_cast<i64>(cfg_.n_embd) * cfg_.hc_n;
             if (!L.hc_attn_norm || !L.hc_ffn_norm ||
                 L.hc_attn_down.n_in != wide || L.hc_attn_down.n_out != cfg_.hc_low_rank ||

@@ -50,6 +50,7 @@ using namespace krk;
 
 struct Args {
     std::string model;
+    std::string ple;
     std::string prompt;
     std::string system;
     // --chat-template NAME|PATH: a builtin by name, or a .jinja file, used
@@ -201,6 +202,9 @@ void usage() {
         "                        is past the OS command line's length limit)\n"
         "  --max-tokens N        tokens to generate (default 256)\n"
         "  --ctx N               KV capacity in tokens (default 4096)\n"
+        "  --ple FILE            an external Engram/PLE table GGUF whose\n"
+        "                        per_layer_token_embd.weight replaces the model's\n"
+        "                        (swap a BF16/Q8 table without touching the weights)\n"
         "  --chunk N             prefill batch size (default 512)\n"
         "  --diffusion-steps N   denoising steps per block, diffuse models only\n"
         "                        (default: the file's diffuse.steps, else 8)\n"
@@ -554,6 +558,7 @@ bool parse(int argc, char **argv, Args *a) {
             return static_cast<u64>(n);
         };
         if (f == "--model" || f == "-m") a->model = next("--model");
+        else if (f == "--ple") a->ple = next("--ple");
         else if (f == "--prompt" || f == "-p") {
             a->prompt = next("--prompt");
             a->prompt_given = true;
@@ -1887,6 +1892,7 @@ int main(int argc, char **argv) {
     cfg.expert_index_path = expert_index_path;
     cfg.host_pool_seed = (a.expert_warmup == 0) ? 0 : -1;
     cfg.model_path = a.model;
+    cfg.ple_path = a.ple;
     // --chat-template: a builtin name, or a path to a .jinja file. Resolved
     // here so a typo is a startup error rather than a silent ChatML prompt on
     // the first turn.

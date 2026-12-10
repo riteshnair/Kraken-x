@@ -33,6 +33,10 @@ class DflashDraft;
 
 struct EngineConfig {
     std::string model_path;
+    // An external Engram/PLE table (`--ple FILE`, as llama.cpp spells it): a
+    // separate GGUF whose per_layer_token_embd.weight replaces the model's, so a
+    // more precise or smaller table can be swapped without touching the weights.
+    std::string ple_path;
     // A chat template to use INSTEAD of the file's (`--chat-template NAME`,
     // where NAME is a builtin, or a path to a .jinja file). Empty keeps the
     // file's own, which is what a file that carries one should always get.

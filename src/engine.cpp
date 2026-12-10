@@ -854,6 +854,9 @@ bool Engine::init(Backend *be, const EngineConfig &cfg, std::string *err) {
     // read, so an override has to be in hand by then.
     if (!cfg.chat_template.empty())
         model_.set_chat_template_override(cfg.chat_template);
+    // --ple: the external Engram table has to be opened by the same load that
+    // binds the PLE layer, so it is handed over before load().
+    model_.set_ple_file(cfg.ple_path);
     if (!model_.load(*be_, cfg.model_path, err)) {
         model_.unload();
         be_ = nullptr;
