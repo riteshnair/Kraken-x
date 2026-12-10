@@ -2997,6 +2997,32 @@ bool Engine::init(Backend *be, const EngineConfig &cfg, std::string *err) {
                               : "");
     }
 
+    // The warmup fills WARM and lets traffic earn VRAM; on the one-launch
+    // dispatch path traffic never promotes, so the device tier stays at whatever
+    // the warmup left. Measured on Qwen4-35B: 1627 experts (3103 MiB) of a
+    // 5727 MiB budget, and the other 8613 table cells read from pinned host at
+    // ~24 GB/s. Spend the rest of the budget here, in layer batches, before the
+    // table is published; promote_batch skips what the budget cannot hold.
+    if (dev_ptr() && be_ && be_->has_device_memory()) {
+        const ModelConfig &mc = model_.cfg();
+        if (mc.is_moe && mc.n_expert > 0 && mc.n_layer > 0) {
+            std::vector<i32> all(static_cast<size_t>(mc.n_expert));
+            for (i32 i = 0; i < mc.n_expert; i++)
+                all[static_cast<size_t>(i)] = i;
+            size_t got = 0;
+            for (i32 l = 0; l < mc.n_layer && got < 4096; l++) {
+                const LayerWeights &L = model_.layers()[static_cast<size_t>(l)];
+                if (!L.experts.present()) continue;
+                got += model_.experts().promote_batch(
+                    L.experts, l, all.data(), mc.n_expert);
+            }
+            if (got)
+                KRK_INFO("device dispatch: promoted %zu expert(s) into the free "
+                         "device budget before publishing",
+                         got);
+        }
+    }
+
     // LAST, and deliberately so: the warmup pass above promotes experts, and a
     // promotion rewrites a slot's device pointers. A table published before it
     // would name addresses the cache has already released.
