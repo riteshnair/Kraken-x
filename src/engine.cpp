@@ -15571,7 +15571,13 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
         const char *e = std::getenv("KRK_NO_WARMUP");
         return e && e[0] == '1';
     }();
-    if (!warmed_ && !no_warmup && !model_.cfg().diffusion) {
+    // A dump or a trace hash is an instrument, and an extra forward before the
+    // prompt writes rows the instrument would read: the rope/chunk tests spawn
+    // the CLI with --dump/--prefill-hash and their row counts and stage hashes
+    // are part of the measurement. The warmup is a latency feature, so it stays
+    // out of any run that is being traced.
+    if (!warmed_ && !no_warmup && dump_path_.empty() && !trace_hash_on_ &&
+        !model_.cfg().diffusion) {
         warmed_ = true;
         const i32 dummy = n_vocab_ > 1 ? 1 : 0;
         if (forward(&dummy, 1, 0, true)) {

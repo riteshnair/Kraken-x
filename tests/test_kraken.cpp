@@ -11820,18 +11820,21 @@ static void test_expert_cache_byte_budget() {
         // the one every miss lands on. On the 256 MiB expert arm (WARM 9600 MiB,
         // 24 greedy tokens, identical stdout) the auto prefix was 4800 MiB and
         // decode ran 139.8 ms/step with xfer 2815 ms of 3216; pinning the whole
-        // tier gave 65.3 ms/step, 15.3 tok/s, xfer 27 ms of enqueue. So the bound
-        // is now a quarter of installed RAM (capped at 16 GiB), and the tier is
-        // pinned WHOLE whenever it fits inside it.
+        // tier gave 65.3 ms/step, 15.3 tok/s, xfer 27 ms of enqueue. A second
+        // measurement (47.9 GiB host, Qwen4-35B 19.5 GiB tier) moved the cap from
+        // a quarter of RAM to "what fits after 16 GiB is left for the desktop",
+        // ceiling 24 GiB: 12.3 GiB pinned ran 11.1 tok/s, the whole 19.5 GiB tier
+        // 13.7 tok/s. So the tier is pinned WHOLE whenever it fits inside that
+        // headroom rule.
         CHECK(krk::pinned_warm_prefix_bytes(0, 96 * gib) == 0,
               "no WARM tier means nothing to pin");
         CHECK(krk::pinned_warm_prefix_bytes(24 * gib, 0) == 0,
               "an unknown host size pins nothing (fails closed)");
-        CHECK(krk::pinned_warm_prefix_bytes(24 * gib, 96 * gib) == 16 * gib,
-              "96 GiB of RAM pins a quarter, capped at 16 GiB");
-        CHECK(krk::pinned_warm_prefix_bytes(200 * gib, 96 * gib) == 16 * gib,
+        CHECK(krk::pinned_warm_prefix_bytes(24 * gib, 96 * gib) == 24 * gib,
+              "96 GiB of RAM pins the whole 24 GiB tier, at the ceiling");
+        CHECK(krk::pinned_warm_prefix_bytes(200 * gib, 96 * gib) == 24 * gib,
               "a larger tier does not raise the pin past that cap");
-        CHECK(krk::pinned_warm_prefix_bytes(64 * gib, 1024 * gib) == 16 * gib,
+        CHECK(krk::pinned_warm_prefix_bytes(64 * gib, 1024 * gib) == 24 * gib,
               "and the cap holds however big the box");
         CHECK(krk::pinned_warm_prefix_bytes(4 * gib, 96 * gib) == 4 * gib,
               "a tier that fits the budget is pinned WHOLE -- the pageable half "

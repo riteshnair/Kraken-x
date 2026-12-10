@@ -251,9 +251,10 @@ inline bool host_staging_fits(size_t need, size_t available, size_t reserve,
 inline size_t pinned_warm_prefix_bytes(size_t warm_bytes, size_t ram_installed) {
     if (warm_bytes == 0 || ram_installed == 0) return 0;
     if (warm_bytes < 65536) return 0;  // a tier smaller than a page is not an arena
-    // Pin the whole tier, up to a quarter of installed RAM, capped at 16 GiB.
-    // This ensures pinned bytes stay within manageable bounds while still
-    // allowing the prefix to cover a meaningful subset of the warm tier.
+    // Pin the whole tier, up to the host headroom rule below: leave 16 GiB for
+    // the desktop and the model's page cache, with an absolute 24 GiB ceiling.
+    // (The first version of this policy was a quarter of installed RAM capped at
+    // 16 GiB; the measurement under the rule below is why it changed.)
     //
     // Measured on the 42.2 GiB REAP-288 set, device budget 7.2 GiB, warm tier
     // 42.4 GiB, 16 decode tokens, same run shape throughout:
