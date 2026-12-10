@@ -10,6 +10,50 @@ for machines with limited memory.
 There is no PyTorch or Python in the inference hot path. The HIP backend does not
 require hipBLAS, MIOpen, or rocBLAS. CPU execution does not require ROCm.
 
+## Measured status (2026-12-11)
+
+RX 6700 XT (gfx1031, 40 CU, 12 GiB), Qwen4-35B-A3B AD Q4_K_M (40 layers + 1
+MTP block, 30 GDN, 256 experts top-8, 160M-row Engram):
+
+| | result |
+|---|---|
+| decode | **24.5-24.6 tok/s** (40.7-40.8 ms/step) after the shared-reduction fix; 32-token greedy text rebaselined (see below) |
+| prefill | **96 tok/s** at chunk 128 (34.1 before the expert-major chunk dispatch) |
+| first token | **43 ms** after the one-shot warmup (was 60-63 ms) |
+| tests | **8,323 / 8,323 checks; all 190 groups pass** |
+
+Chunk invariance is green. `test_prefill_chunk_bitexact` hashes
+`a451a2b2a9b1e411` for every chunk size on the 531-token fixture (1, 2, 3, 4,
+8, 9, 16, 32, 512), and the 16/32-row arms agree bit for bit. The last open
+gate was a real arithmetic defect, not attention: the 3-matrix q/k/v
+`gemm_group` (one fused launch at n=1) and the per-matrix `gemv` fallback at
+n>=2 inlined `d_wave_reduce_sum` at two call sites, and `-ffast-math` picked
+two different add schedules around the shuffles. On the tie-heavy fixture rows
+that moved a q/k/v value by one f16 ulp. `attn.xn` (the projection input) was
+dumped and is bit-identical at every position, which put the difference inside
+the GEMM reduction, not the attention kernel. One noinline
+`d_wave_reduce_sum_shared` now serves the fused group and every gemv rung, so
+the schedule cannot depend on the kernel that calls it. The fused-vs-fallback
+repro is `kraken-bench --bitexact` (`qkv-fixture`), and the full log is in
+[docs/traces/](docs/traces/).
+
+The 32-token greedy text after the fix is
+`, I'm trying to make a simple game where you have to click on a target that
+moves around the screen. I have the target moving around the screen,`. This is
+a deliberate rebaseline: the previous text came from the two different inlined
+reductions, and the new text is the one shared tree. There is no external
+oracle for this checkpoint (the local llama.cpp build rejects its tokenizer),
+so the claim is determinism and chunk invariance, not byte-equality with an
+older binary. Full evidence:
+[docs/Kraken-x-audit-2026-12-11-0328.md](docs/Kraken-x-audit-2026-12-11-0328.md).
+
+MTP: the in-file lane block now loads and drafts (probe target rank 2, 4.8 ms).
+`--mtp-spec` is **experimental**: 68-75% step-1 acceptance, but 143 ms/round
+against a 40.5 ms plain step on this card, because a verify pass reads each
+token's experts and 7,224 of 10,240 expert cells are host-resident. The help
+text carries these numbers; it is not a win here.
+
+
 ## Current capabilities
 
 - Native HIP kernels for RDNA2, RDNA3, and RDNA4 targets.

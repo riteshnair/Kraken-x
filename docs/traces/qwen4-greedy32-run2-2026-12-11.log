@@ -1,0 +1,64 @@
+[info ] HIP 7.18.26491 | driver 71826491 | AMD Radeon RX 6700 XT | gfx1031 | 40 CU | 12.0 GiB VRAM | BAR: runtime reports 256 MiB aperture (a hint, measured at init)
+[warn ] device AMD Radeon RX 6700 XT (gfx1031) has no WMMA — falling back to packed-math kernels
+[warn ] architecture 'qwen4exp': carries 1 multi-token-prediction block(s) (blk.40): loaded behind --mtp-probe (one block forward, compared against the target's argmax) and usable as a drafter with --mtp-spec (known: llama, phi3, phi3moe, gptneox, gptj, phi2, bitnet-b1.58, mpt, bloom, falcon, chatglm, glm4, glm4moe, mellum, phimoe, minicpm, minicpm3, qwen2vl, qwen38, gpt2, qwen2, qwen3, qwen3moe, qwen2moe, qwen, internlm2, olmo, xverse, olmo2, seed_oss, smollm3, olmoe, qwen35, qwen35moe, lfm2moe, lfm2, gemma, gemma2, gemma3, gemma4, qwen3vl, qwen4exp, deepseek2, deepseek4, deepseek41, deepseek4-dspark, nemotron_h, nemotron_h_moe, qwen4-mtp, dflash, qwen35-dflash-draft, dflash-draft, dspark, laguna, gpt-oss, k2-horizon, minimax-m3, muse-glimmer, spark2_5, diffuse)
+[warn ] chat template: the file's template is outside the supported subset (unsupported template tag '{% macro %}' (this engine implements if/for/set/raw/break/continue)); falling back to the builtin 'chatml' for arch 'qwen4exp'
+[info ] ple: 160003584 rows of 128 read from the mapping (88 B/row), 16 head(s) per token
+[info ] weight residency: all 2.87 GiB of weights resident (8.73 GiB budget)
+[info ] rope pairing: NeoX half-split (channel j with j + 32)
+[info ] loaded Qwen4-35B-A3B-Uncensored (qwen4exp): 40 layers, 2048 embd, 16/2 heads, hd=256, ff=512, vocab=248320
+[info ] gated delta net: 30 recurrent layers of 40 (every 4 attends), ssm 16 key x 32 value heads, state 128, conv kernel 4, rope 64/256
+[info ] per-layer embedding: 16 head(s) of 128, 3-gram window, conv 4 dilated by 3 (9 row(s) of history)
+[info ] qsa: 11 layer(s) carry an indexer (4 head(s) of 128, ratio 4, top_k 2048 cells) -- block selection on
+[info ] hyper-connections: 4 lane(s) of 2048 through 256, residual 8192 wide
+[info ] vram at start: 12272 MiB total, 8474 MiB free before this engine allocates (3798 MiB already held by the driver/other processes)
+[info ] qsa indexer: 10 layer(s) keep their raw keys on the host (2 MiB), 512 compact cells per row at the budget
+[info ] vram headroom: 8.04 GiB free of 11.98 GiB total, 1.00 GiB reserved (KRK_VRAM_RESERVE_MB overrides)
+[info ] mem policy: process working set capped at 38.3 GiB (80% of 47.9 GiB planned)
+[info ] vram policy: 10.0 GiB cap (3.9 GiB already in use, 23.0 GiB demand, 8.0 GiB free of 12.0 GiB, 1.0 GiB reserved) -> expert budget 6204.4 MiB
+[info ] ram policy: 47.9 GiB of the host room is the file mapping itself (the disk tier's page cache); WARM gets what is left
+[info ] ram policy: 28.8 GiB budget (47.9 GiB installed, 40.6 GiB free now) -> expert WARM tier 19540 MiB
+[info ] H2D verdict: reused the cached 16 MiB one (from the cache, measured 2 h ago on driver 71826491)
+[info ] host->device path: pageable promotions use the driver's blocking copy -- a 16 MiB copy from the cache, measured 2 h ago on driver 71826491 at 11.5 GB/s through the staging ring, 12.7 GB/s direct, 15.1 GB/s blocking, 21.4 GB/s from pinned memory. The aperture is a FIRMWARE setting (Above 4G decoding + Resizable BAR) and the runtime's own attribute for it is unreliable, so all three mechanisms are measured and the fastest runs, cached per card: KRK_H2D_PROBE_RERUN=1 re-measures, KRK_H2D_CACHE=0 disables the cache, KRK_WARM_DMA=0|1|2 forces a path, KRK_H2D_PROBE=0 skips the probe.
+[info ] aperture: the runtime reports a 256 MiB window, but the measurement says WIDE -- the best pageable path reached 0.71x the pinned rate, which only happens when the driver writes straight into the aperture (Resizable BAR on). The runtime attribute is a hint; these rates are the fact.
+[info ] expert cache: pinning the whole routed set (19540 MiB) for the one-launch dispatch -- 13336 MiB of it cannot be resident in the 6204 MiB device budget, and a kernel can only read the overflow from PINNED host memory (measured 24.3 GiB/s on this card against 485 GiB/s for VRAM). Pageable WARM would leave the table unpublishable.
+[info ] expert cache: budget 6204.4 MiB + WARM 19540 MiB pageable, 256 experts x top-8, 40 layers, policy LFU+aging (pin at 24 hits, decay every 64); cold reads are read-through
+[warn ] expert cache: the routed set is 19.1 GiB and the device budget is only 6.1 GiB (32%) — the cache is spending its budget churning rather than holding. the WARM tier still holds the full set, so a device miss promotes from RAM instead of reading the file
+[warn ] kv-quant turbo3 is the default but this backend has no reader for that cache layout -- falling back to f16 for this model (pass --kv-quant f16 to make that explicit)
+[info ] recurrent state: 30 layers, 62.8 MiB f32
+[info ] workspaces ready: chunk=512 ctx=512 KV=10 MiB (load 2270 ms)
+[info ] expert warmup: the one-launch dispatch asked for every expert in the tier, so this phase runs to the set (19.1 GiB) instead of the 20000 ms ceiling -- a table cannot name a cell the warmup never filled
+[info ] expert warmup: using E:\Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf.krakenexperts.json (62 positions, full-forward, 10240 ranked pairs)
+[info ] expert warmup: ranked order, 4 rounds, 256 experts/layer deep; WARM 19540 MiB of 19540 MiB in 10240 slots (19540 MiB read in 4784 ms = 4.0 GB/s; book 83 ms + room 0 ms, alloc 5396 ms of which 3449 overlapped the read, commit 2 ms), VRAM +1627 experts (3103 MiB of a 50% seed cap, 1627 slots); 7953 ms
+[info ] expert cache: hot ring off (opt-in: KRK_EXPERT_PIN_MB=<n>, or KRK_EXPERT_PIN=1) -- it measured +10.8% prefill but crashes a long decode in the pool's async reuse path
+[info ] expert cache: budget clamped 6204 -> 5727 MiB (3103 MiB resident plus 2624 MiB really free beside a 2454 MiB floor). The budget is planned before the KV cache and the workspaces exist; this one is measured after them.
+[info ] vram ledger (after init): 12272 MiB total = weights 2896 + kv 10 + experts 3135 (pool 3135 + ring 0; live 3103, reusable 0, budget 5727) + workspaces 199 + free 5078 + unaccounted 954 [allocator live 6502 in 1117 buffers, largest 515]
+[info ] expert warmup: using E:\Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf.krakenexperts.json (62 positions, full-forward, 10240 ranked pairs)
+[warn ] expert pool: holding at 5751 MiB with 2423 MiB free beside a 2454 MiB floor -- further experts stay in WARM instead of taking the card's last memory (KRK_VRAM_FLOOR_MB overrides the floor)
+[info ] device dispatch: promoted 3603 expert(s) into the free device budget before publishing (ranked by the expert index)
+[info ] device dispatch: table published (10240 entries x 3 matrices, 1.2 MiB): 3010 cell(s) in VRAM, 7230 read in place from pinned host memory, so KRK_DEV_PTR=1 routes without a host pointer per expert -- the overflow of a set that does not fit the card is read where it lives (24.3 GiB/s measured)
+KRAKEN 0.1.0 | AMD Radeon RX 6700 XT (gfx1031, RDNA2, 40 CU, wave32, packed-math, BAR: runtime says 256 MiB)
+, I'm trying to make a simple game where you have to click on a target that moves around the screen. I have the target moving around the screen,
+[stats ] load      11283 ms, 2.83 GiB uploaded of 2.83 GiB weights in 1053 ms = 2.7 GB/s
+[stats ] prefill   1 tok in 43.6 ms = 23.0 tok/s
+[stats ] decode    32 tok in 1260.2 ms over 31 timed steps = 24.6 tok/s (40.7 ms/step)
+[stats ] device    9.62 GiB in use of 11.98 GiB (2.37 GiB free)
+[stats ] h2d       141 of 143 probed run(s) reused a cached verdict (99%), 2 measured the card at 58.5 ms on average, so the cache has avoided about 8248 ms of probing
+[stats ] h2d          16 MiB: 141 of 143 reused (99%), 2 measured at 58.5 ms -> about 8248 ms avoided
+[stats ] range     f16 activation bounds fired: silu 0, experts-sum 0, residual 0
+[stats ] range     residual rows stored scaled: max exponent 0
+[stats ] kv        flat: whole cache resident in VRAM (no tiering traffic)
+[stats ] active-stage issued 0, consumed 0, demand wait 0.000 ms
+[stats ] pool-alloc where: trim 0.9 ms | driver query 28.7 ms (8461 probe(s)) | new cell 335.8 ms
+[stats ] expert-pool budget 6005389722 committed 6026362880 live 5990383616 reusable 28377088 bytes; alloc 9112 reuse 6578 trim 0 guard-fallback 0 | release 2220 mark(s) for 6660 slice(s), reader-done 858 | honour device 6578 host 0 implicit 0, host-wait 0.000 ms
+[stats ] experts   5727 MiB VRAM budget, 3010/0 slots resident, 0 pinned | WARM 19540 MiB (19540 pinned of a 19540 budget), 10240 held (19540 MiB, 0 MiB prefetched)
+[stats ] cache     0 acquires | HOT hits 0 (0.0%) | WARM hits 0 (0.0%) | in place 0 (0.0%) | COLD misses 0 (0.0%)
+[stats ] transfer  3603 promotions, 6878 MiB in 804.0 ms = 8.4 GB/s (223.1 us/expert in 40 batches) | 2220 VRAM evictions kept in WARM, 4268 MiB | 0 MiB read from the file (0.00 MiB/tok)
+[stats ] expert-path  read      0.0 ms | room    102.4 ms | alloc    199.9 ms | xfer      8.3 ms | (promote total    804.0 ms)
+[stats ] evict       124 scan(s), 1984 slot visits, 0.1 ms scanning + 102.3 ms releasing = 44 ns/visit, 16 visits/scan | index 3010/3010 keys/resident
+[stats ] pinned    1667 batch(es), 9981 MiB on the copy stream; 7009 MiB over 108 timed batch(es) in 768.4 ms = 8.9 GB/s | 0 per-tensor copy(ies) coalesced into their neighbours
+[stats ]           the promote timers above wrap the ENQUEUE of a pinned copy, not its flight: read this line for the rate, and the step time for its cost. Every batch here is one expert (about 1.7 MiB), and bar_probe puts a single copy of that size at 12.6 GB/s against 28.3 for 1 GiB -- the fixed per-copy latency, not the link, is what a small promotion pays. 0 coalesced means the entries were not adjacent, so a decode difference is not from it
+[stats ] warm      19540 MiB capacity, 100.0% in use | 0 admissions, 0 evictions, 0 rejects | 2220 device evictions, 0 decay events | 19540 MiB pinned
+[stats ] memory    peak working set 25986.9 MiB, working set 25986.9 MiB, private 26158.5 MiB
+[info ] vram ledger (at teardown): 12272 MiB total = weights 2896 + kv 10 + experts 5747 (pool 5747 + ring 0; live 5713, reusable 27, budget 5727) + workspaces 199 + free 2423 + unaccounted 997 [allocator live 9139 in 1316 buffers, largest 515]
+[info ] device dispatch (KRK_DEV_PTR=1): 1320 layer(s) ran as one launch through the expert table, 0 chunk(s) kept the per-expert path (a row set above the tiled kernel's small-row threshold), 0 fell back
+

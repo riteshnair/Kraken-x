@@ -114,7 +114,7 @@ __global__ void __launch_bounds__(THREADS)
     for (int c = lane + nch0; c < nch1; c += 32)
         part += dot_chunks(fl.wt[m], wrow, fl.in[m], c, c + 1);
 
-    part = d_wave_reduce_sum(part);
+    part = d_wave_reduce_sum_shared(part);
     if (lane == 0) {
         if (sp == 1)
             fl.out[m][row] = static_cast<_Float16>(part);
@@ -159,8 +159,8 @@ __global__ void __launch_bounds__(THREADS)
         g += dot_chunks(wtg, grow, x, c, c + 1);
         u += dot_chunks(wtu, urow, x, c, c + 1);
     }
-    g = d_wave_reduce_sum(g);
-    u = d_wave_reduce_sum(u);
+    g = d_wave_reduce_sum_shared(g);
+    u = d_wave_reduce_sum_shared(u);
     if (lane == 0) {
         const f32 hg = static_cast<f32>(static_cast<_Float16>(g));
         const f32 hu = static_cast<f32>(static_cast<_Float16>(u));

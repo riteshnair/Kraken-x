@@ -3613,7 +3613,18 @@ public:
         // span and books its own bytes; booking them here as well would count
         // the same traffic twice and make the group look like a second, wider
         // reader of the same weights.
-        if (rows != 1 || n_mat < 1 || n_mat > 8 || !fused_layer_) {
+        //
+        // KRK_FUSED_LAYER_MAX narrows the fusion by group width. It is the
+        // bisect knob for a per-width arithmetic difference: the 3-matrix
+        // q/k/v group and the 2-matrix gate/up pair do not share a launch
+        // shape, so a hash that moves with one of them can be pinned without
+        // turning the whole fusion off. Default 8 (everything expressible).
+        static const int fused_max = [] {
+            const char *e = std::getenv("KRK_FUSED_LAYER_MAX");
+            const int v = e ? std::atoi(e) : 8;
+            return (v >= 1 && v <= 8) ? v : 8;
+        }();
+        if (rows != 1 || n_mat < 1 || n_mat > fused_max || !fused_layer_) {
             krk_op_scope.retag("gemm_group(fallback)");
             // Per-matrix type in the fallback too: the group's `wt` is only the
             // default, and a fallback that decodes a Q4_K matrix as the group's

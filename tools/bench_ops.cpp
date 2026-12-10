@@ -2008,6 +2008,132 @@ void print_q8_bytes(const char *tag, i64 n_rows, i64 row_bytes, const Q8Bytes &r
 // cache whose bytes or whose attention output depend on the chunk size is not a
 // layout with a rounding property, it is a cache mode that changes the token
 // stream -- which is exactly what --kv-quant int8 is refused for.
+// The 3-matrix q/k/v group at the prefill-gate fixture's own shape and weight
+// pattern (n_out 512|128|128, n_in 512, F16, wv's multiples of 0.03). The
+// generic group+silu cases above use two equal matrices and random data; this
+// is the shape and the tie-heavy data that moved the chunk hash.
+BitExact group_qkv_case(Backend *be, DType t, i64 rows, i64 which) {
+    const i64 n_in = 512;
+    const i64 n_out[3] = {512, 128, 128};
+    auto wvf = [](i64 i) {
+        const i32 m = static_cast<i32>(i % 11) - 5;
+        return static_cast<f32>(m) * 0.03f;
+    };
+    void *wd[3] = {nullptr, nullptr, nullptr};
+    std::vector<u16> wbuf[3];
+    for (int m = 0; m < 3; m++) {
+        wbuf[m].resize(static_cast<size_t>(n_out[m] * n_in));
+        for (size_t i = 0; i < wbuf[m].size(); i++)
+            wbuf[m][i] = fp32_to_fp16(wvf(static_cast<i64>(m) * 100000 + static_cast<i64>(i)));
+        wd[m] = be->alloc(wbuf[m].size() * 2);
+        be->upload(wd[m], wbuf[m].data(), wbuf[m].size() * 2, 0);
+    }
+    std::vector<u16> x(static_cast<size_t>(rows * n_in));
+    for (i64 r = 0; r < rows; r++)
+        for (i64 c = 0; c < n_in; c++)
+            x[static_cast<size_t>(r * n_in + c)] = fp32_to_fp16(wvf(700000 + r * 1000 + c));
+    void *xd = be->alloc(x.size() * 2);
+    be->upload(xd, x.data(), x.size() * 2, 0);
+    void *o1[3], *on[3];
+    for (int m = 0; m < 3; m++) {
+        o1[m] = be->alloc(static_cast<size_t>(n_out[m]) * 2);
+        on[m] = be->alloc(static_cast<size_t>(rows * n_out[m]) * 2);
+    }
+    bool fused1 = false, fusedn = false;
+    const void *xrow1 = static_cast<const u8 *>(xd) +
+                        static_cast<size_t>(rows - 1) * static_cast<size_t>(n_in) * 2;
+    be->gemm_group(o1, xrow1, wd, t, n_out, n_in, 3, 1, false, &fused1, false);
+    be->gemm_group(on, xd, wd, t, n_out, n_in, 3, rows, false, &fusedn, false);
+    std::vector<u16> a(static_cast<size_t>(n_out[which])), b(a.size());
+    be->download(a.data(), o1[which], a.size() * 2);
+    be->download(b.data(),
+                 static_cast<const u8 *>(on[which]) +
+                     static_cast<size_t>(rows - 1) * static_cast<size_t>(n_out[which]) * 2,
+                 b.size() * 2);
+    const BitExact r = cmp_half(a, b, n_out[which]);
+    for (int m = 0; m < 3; m++) {
+        be->release(o1[m]);
+        be->release(on[m]);
+        be->release(wd[m]);
+    }
+    be->release(xd);
+    return r;
+}
+
+// Replay the gate fixture's own layer-2 input row through the 3-matrix q/k/v
+// group. The fixture's attn_q/k/v are F16 wv(base + i) with bases
+// 100/200/300 + layer*1000, so this is the exact model call, not a lookalike.
+// Returns false when the dump was not supplied (the arm is opt-in via
+// KRK_QKV_X=<KRK_DUMP file> and KRK_QKV_ROW=<token>).
+bool group_qkv_fixture_case(Backend *be, i64 pos, i64 which, BitExact *out) {
+    const char *path = std::getenv("KRK_QKV_X");
+    if (!path || !*path) return false;
+    std::vector<f32> xrow;
+    std::FILE *f = std::fopen(path, "rb");
+    if (!f) return false;
+    char line[16384];
+    i64 seen = 0;
+    while (std::fgets(line, sizeof line, f)) {
+        if (std::strncmp(line, "attn.xn L02 ", 12) != 0) continue;
+        if (seen++ != pos) continue;
+        char *p = line;
+        for (int k = 0; k < 3 && p; k++) p = std::strchr(p + 1, ' ');
+        char *q = p;
+        while (q && *q && xrow.size() < 512) {
+            char *end = nullptr;
+            const f32 v = std::strtof(q, &end);
+            if (end == q) break;
+            xrow.push_back(v);
+            q = end;
+        }
+        break;
+    }
+    std::fclose(f);
+    if (xrow.size() != 512) return false;
+    const i64 n_in = 512;
+    const i64 n_out[3] = {512, 128, 128};
+    auto wvf = [](i64 i) {
+        const i32 m = static_cast<i32>(i % 11) - 5;
+        return static_cast<f32>(m) * 0.03f;
+    };
+    void *wd[3] = {nullptr, nullptr, nullptr};
+    std::vector<u16> wbuf[3];
+    for (int m = 0; m < 3; m++) {
+        wbuf[m].resize(static_cast<size_t>(n_out[m] * n_in));
+        const i64 base = (m == 0 ? 100 : m == 1 ? 200 : 300) + 2 * 1000;
+        for (size_t i = 0; i < wbuf[m].size(); i++)
+            wbuf[m][i] = fp32_to_fp16(wvf(base + static_cast<i64>(i)));
+        wd[m] = be->alloc(wbuf[m].size() * 2);
+        be->upload(wd[m], wbuf[m].data(), wbuf[m].size() * 2, 0);
+    }
+    // Two rows: row 0 is the dumped row (the fused call compares it), row 1 is
+    // a copy so the fallback has a real M=2 input.
+    std::vector<u16> x(2 * 512);
+    for (int r = 0; r < 2; r++)
+        for (int c = 0; c < 512; c++) x[r * 512 + c] = fp32_to_fp16(xrow[c]);
+    void *xd = be->alloc(x.size() * 2);
+    be->upload(xd, x.data(), x.size() * 2, 0);
+    void *o1[3], *on[3];
+    for (int m = 0; m < 3; m++) {
+        o1[m] = be->alloc(static_cast<size_t>(n_out[m]) * 2);
+        on[m] = be->alloc(static_cast<size_t>(2 * n_out[m]) * 2);
+    }
+    bool f1 = false, fn = false;
+    be->gemm_group(o1, xd, wd, DType::F16, n_out, n_in, 3, 1, false, &f1, false);
+    be->gemm_group(on, xd, wd, DType::F16, n_out, n_in, 3, 2, false, &fn, false);
+    std::vector<u16> a(static_cast<size_t>(n_out[which])), b(a.size());
+    be->download(a.data(), o1[which], a.size() * 2);
+    be->download(b.data(), on[which], b.size() * 2);
+    *out = cmp_half(a, b, n_out[which]);
+    for (int m = 0; m < 3; m++) {
+        be->release(o1[m]);
+        be->release(on[m]);
+        be->release(wd[m]);
+    }
+    be->release(xd);
+    return true;
+}
+
 i64 arm_rows_bitexact(Backend *be) {
     struct Case {
         const char *what;
@@ -2062,6 +2188,30 @@ i64 arm_rows_bitexact(Backend *be) {
                            cmp_row, r);
         }
     }
+    // ---- the 3-matrix q/k/v group at the gate fixture's shape --------------
+    if (std::getenv("KRK_QKV_X")) {
+        const i64 pos = std::getenv("KRK_QKV_ROW")
+                            ? std::atoll(std::getenv("KRK_QKV_ROW"))
+                            : 406;
+        for (i64 m = 0; m < 3; m++) {
+            BitExact fx;
+            if (group_qkv_fixture_case(be, pos, m, &fx)) {
+                if (fx.differ) differing++;
+                print_bitexact("qkv-fixture", "f16", m == 0 ? 512 : 128, 512, 2,
+                               0, fx);
+            }
+        }
+    }
+    for (i64 nrows : {static_cast<i64>(2), static_cast<i64>(4),
+                      static_cast<i64>(8), static_cast<i64>(16)}) {
+        for (i64 m = 0; m < 3; m++) {
+            const BitExact r = group_qkv_case(be, DType::F16, nrows, m);
+            if (r.differ) differing++;
+            print_bitexact("group-qkv", "f16", m == 0 ? 512 : 128, 512, nrows,
+                           nrows - 1, r);
+        }
+    }
+
     // ---- attention: the kernel the model-level bisect named ---------------
     //
     // Same verdict shape as above, one level up the stack: the whole attention

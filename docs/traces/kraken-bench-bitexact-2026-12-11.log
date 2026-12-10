@@ -1,0 +1,216 @@
+[info ] HIP 7.18.26491 | driver 71826491 | AMD Radeon RX 6700 XT | gfx1031 | 40 CU | 12.0 GiB VRAM | BAR: runtime reports 256 MiB aperture (a hint, measured at init)
+device: AMD Radeon RX 6700 XT (gfx1031, RDNA2, 40 CU, wave32, packed-math, BAR: runtime says 256 MiB)
+
+launch floor (copy_act n=32): 4.38 us per call
+
+pool primitives: event create+destroy 0.14 us | record 28.52 us | query 0.02 us | wait 1.29 us | record+query a pending event 26.29 us
+pool round trip (8 cells of 256 KiB, budget 2048 KiB): 18.69 us ready | 19.00 us with a queued reader | alloc 11 reuse 816 trim 0
+pool burst (3 slices of 256 KiB, a queued reader): 19.04 us one mark | 72.71 us one record per slice | 102 vs 306 mark(s) for 612 slice(s)
+queue state (8192 x copy_act n=32 pre-issued): device left to drain 2665 us vs 1398 us empty (a launch: 1528 vs 262 us)
+primitives, host enqueue per call: record 0.28 us | copy 1.99 us, median of 8 (empty queue: record 0.28 | copy 2.40)
+primitives, device cost per call: record 41.6 us | copy 23.9 us (empty queue: record 21.8 | copy 4.1)  [time_calls arms, which see only the dominant half: record 28.52 | copy 4.38]
+
+one    q4_k   out=4096    in=4096   rows=1       33.41 us      9.44 MB    282.5 GB/s    1.00 TFLOP/s  ok   chk=6.45e-04/1e-02 nan=0 inf=0
+
+rows bit-exactness (same weights, same input row, rows=1 against rows=N):
+  gemm           q4_k  out=4096   in=4096  rows=2   row=1   IDENTICAL (4096 values)
+  gemm           q4_k  out=4096   in=4096  rows=4   row=3   IDENTICAL (4096 values)
+  gemm           q4_k  out=4096   in=4096  rows=8   row=7   IDENTICAL (4096 values)
+  gemm           q4_k  out=4096   in=4096  rows=9   row=8   IDENTICAL (4096 values)
+  gemm           q4_k  out=4096   in=4096  rows=12  row=11  IDENTICAL (4096 values)
+  gemm           q4_k  out=4096   in=4096  rows=16  row=15  IDENTICAL (4096 values)
+  gemm           q4_k  out=4096   in=4096  rows=32  row=31  IDENTICAL (4096 values)
+  gemm           q4_k  out=4096   in=4096  rows=64  row=63  IDENTICAL (4096 values)
+  gemm           q6_k  out=4096   in=4096  rows=2   row=1   IDENTICAL (4096 values)
+  gemm           q6_k  out=4096   in=4096  rows=4   row=3   IDENTICAL (4096 values)
+  gemm           q6_k  out=4096   in=4096  rows=8   row=7   IDENTICAL (4096 values)
+  gemm           q6_k  out=4096   in=4096  rows=9   row=8   IDENTICAL (4096 values)
+  gemm           q6_k  out=4096   in=4096  rows=12  row=11  IDENTICAL (4096 values)
+  gemm           q6_k  out=4096   in=4096  rows=16  row=15  IDENTICAL (4096 values)
+  gemm           q6_k  out=4096   in=4096  rows=32  row=31  IDENTICAL (4096 values)
+  gemm           q6_k  out=4096   in=4096  rows=64  row=63  IDENTICAL (4096 values)
+  gemm           q8_0  out=4096   in=4096  rows=2   row=1   IDENTICAL (4096 values)
+  gemm           q8_0  out=4096   in=4096  rows=4   row=3   IDENTICAL (4096 values)
+  gemm           q8_0  out=4096   in=4096  rows=8   row=7   IDENTICAL (4096 values)
+  gemm           q8_0  out=4096   in=4096  rows=9   row=8   IDENTICAL (4096 values)
+  gemm           q8_0  out=4096   in=4096  rows=12  row=11  IDENTICAL (4096 values)
+  gemm           q8_0  out=4096   in=4096  rows=16  row=15  IDENTICAL (4096 values)
+  gemm           q8_0  out=4096   in=4096  rows=32  row=31  IDENTICAL (4096 values)
+  gemm           q8_0  out=4096   in=4096  rows=64  row=63  IDENTICAL (4096 values)
+  gemm           f16   out=4096   in=4096  rows=2   row=1   IDENTICAL (4096 values)
+  gemm           f16   out=4096   in=4096  rows=4   row=3   IDENTICAL (4096 values)
+  gemm           f16   out=4096   in=4096  rows=8   row=7   IDENTICAL (4096 values)
+  gemm           f16   out=4096   in=4096  rows=9   row=8   IDENTICAL (4096 values)
+  gemm           f16   out=4096   in=4096  rows=12  row=11  IDENTICAL (4096 values)
+  gemm           f16   out=4096   in=4096  rows=16  row=15  IDENTICAL (4096 values)
+  gemm           f16   out=4096   in=4096  rows=32  row=31  IDENTICAL (4096 values)
+  gemm           f16   out=4096   in=4096  rows=64  row=63  IDENTICAL (4096 values)
+  gemm           q4_k  out=512    in=2048  rows=2   row=1   IDENTICAL (512 values)
+  gemm           q4_k  out=512    in=2048  rows=4   row=3   IDENTICAL (512 values)
+  gemm           q4_k  out=512    in=2048  rows=8   row=7   IDENTICAL (512 values)
+  gemm           q4_k  out=512    in=2048  rows=9   row=8   IDENTICAL (512 values)
+  gemm           q4_k  out=512    in=2048  rows=12  row=11  IDENTICAL (512 values)
+  gemm           q4_k  out=512    in=2048  rows=16  row=15  IDENTICAL (512 values)
+  gemm           q4_k  out=512    in=2048  rows=32  row=31  IDENTICAL (512 values)
+  gemm           q4_k  out=512    in=2048  rows=64  row=63  IDENTICAL (512 values)
+  group+silu     q4_k  out=512    in=2048  rows=2   row=1   IDENTICAL (512 values)
+  group+silu     q4_k  out=512    in=2048  rows=4   row=3   IDENTICAL (512 values)
+  group+silu     q4_k  out=512    in=2048  rows=8   row=7   IDENTICAL (512 values)
+  group+silu     q4_k  out=512    in=2048  rows=9   row=8   IDENTICAL (512 values)
+  group+silu     q4_k  out=512    in=2048  rows=12  row=11  IDENTICAL (512 values)
+  group+silu     q4_k  out=512    in=2048  rows=16  row=15  IDENTICAL (512 values)
+  group+silu     q4_k  out=512    in=2048  rows=32  row=31  IDENTICAL (512 values)
+  group+silu     q4_k  out=512    in=2048  rows=64  row=63  IDENTICAL (512 values)
+  group+silu     q8_0  out=512    in=2048  rows=2   row=1   IDENTICAL (512 values)
+  group+silu     q8_0  out=512    in=2048  rows=4   row=3   IDENTICAL (512 values)
+  group+silu     q8_0  out=512    in=2048  rows=8   row=7   IDENTICAL (512 values)
+  group+silu     q8_0  out=512    in=2048  rows=9   row=8   IDENTICAL (512 values)
+  group+silu     q8_0  out=512    in=2048  rows=12  row=11  IDENTICAL (512 values)
+  group+silu     q8_0  out=512    in=2048  rows=16  row=15  IDENTICAL (512 values)
+  group+silu     q8_0  out=512    in=2048  rows=32  row=31  IDENTICAL (512 values)
+  group+silu     q8_0  out=512    in=2048  rows=64  row=63  IDENTICAL (512 values)
+  group+silu     f16   out=512    in=2048  rows=2   row=1   IDENTICAL (512 values)
+  group+silu     f16   out=512    in=2048  rows=4   row=3   IDENTICAL (512 values)
+  group+silu     f16   out=512    in=2048  rows=8   row=7   IDENTICAL (512 values)
+  group+silu     f16   out=512    in=2048  rows=9   row=8   IDENTICAL (512 values)
+  group+silu     f16   out=512    in=2048  rows=12  row=11  IDENTICAL (512 values)
+  group+silu     f16   out=512    in=2048  rows=16  row=15  IDENTICAL (512 values)
+  group+silu     f16   out=512    in=2048  rows=32  row=31  IDENTICAL (512 values)
+  group+silu     f16   out=512    in=2048  rows=64  row=63  IDENTICAL (512 values)
+  group-qkv      f16   out=512    in=512   rows=2   row=1   IDENTICAL (512 values)
+  group-qkv      f16   out=128    in=512   rows=2   row=1   IDENTICAL (128 values)
+  group-qkv      f16   out=128    in=512   rows=2   row=1   IDENTICAL (128 values)
+  group-qkv      f16   out=512    in=512   rows=4   row=3   IDENTICAL (512 values)
+  group-qkv      f16   out=128    in=512   rows=4   row=3   IDENTICAL (128 values)
+  group-qkv      f16   out=128    in=512   rows=4   row=3   IDENTICAL (128 values)
+  group-qkv      f16   out=512    in=512   rows=8   row=7   IDENTICAL (512 values)
+  group-qkv      f16   out=128    in=512   rows=8   row=7   IDENTICAL (128 values)
+  group-qkv      f16   out=128    in=512   rows=8   row=7   IDENTICAL (128 values)
+  group-qkv      f16   out=512    in=512   rows=16  row=15  IDENTICAL (512 values)
+  group-qkv      f16   out=128    in=512   rows=16  row=15  IDENTICAL (128 values)
+  group-qkv      f16   out=128    in=512   rows=16  row=15  IDENTICAL (128 values)
+
+attention bit-exactness (same cache, one row per call against one call of N rows):
+  attn           hd128/16h out=2048   in=64    rows=2   row=1   IDENTICAL (4096 values)
+  attn           hd128/16h out=2048   in=64    rows=4   row=3   IDENTICAL (8192 values)
+  attn           hd128/16h out=2048   in=64    rows=8   row=7   IDENTICAL (16384 values)
+  attn           hd128/16h out=2048   in=64    rows=16  row=15  IDENTICAL (32768 values)
+  attn           hd128/16h out=2048   in=200   rows=2   row=1   IDENTICAL (4096 values)
+  attn           hd128/16h out=2048   in=200   rows=4   row=3   IDENTICAL (8192 values)
+  attn           hd128/16h out=2048   in=200   rows=8   row=7   IDENTICAL (16384 values)
+  attn           hd128/16h out=2048   in=200   rows=16  row=15  IDENTICAL (32768 values)
+  attn           hd256/16h out=4096   in=64    rows=2   row=1   IDENTICAL (8192 values)
+  attn           hd256/16h out=4096   in=64    rows=4   row=3   IDENTICAL (16384 values)
+  attn           hd256/16h out=4096   in=64    rows=8   row=7   IDENTICAL (32768 values)
+  attn           hd256/16h out=4096   in=64    rows=16  row=15  IDENTICAL (65536 values)
+  attn           hd256/16h out=4096   in=200   rows=2   row=1   IDENTICAL (8192 values)
+  attn           hd256/16h out=4096   in=200   rows=4   row=3   IDENTICAL (16384 values)
+  attn           hd256/16h out=4096   in=200   rows=8   row=7   IDENTICAL (32768 values)
+  attn           hd256/16h out=4096   in=200   rows=16  row=15  IDENTICAL (65536 values)
+  attn           hd64/8h out=512    in=64    rows=2   row=1   IDENTICAL (1024 values)
+  attn           hd64/8h out=512    in=64    rows=4   row=3   IDENTICAL (2048 values)
+  attn           hd64/8h out=512    in=64    rows=8   row=7   IDENTICAL (4096 values)
+  attn           hd64/8h out=512    in=64    rows=16  row=15  IDENTICAL (8192 values)
+  attn           hd64/8h out=512    in=200   rows=2   row=1   IDENTICAL (1024 values)
+  attn           hd64/8h out=512    in=200   rows=4   row=3   IDENTICAL (2048 values)
+  attn           hd64/8h out=512    in=200   rows=8   row=7   IDENTICAL (4096 values)
+  attn           hd64/8h out=512    in=200   rows=16  row=15  IDENTICAL (8192 values)
+
+matrix-core prefill (hd 64/128/256/512 + window): one call of N rows against one call per 16-row tile:
+  attn-wmma      hd64/8h out=512    in=64    rows=16  row=15  IDENTICAL (8192 values)
+  attn-wmma      hd64/8h   in=64    rows=16  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd64/8h out=512    in=64    rows=32  row=31  IDENTICAL (16384 values)
+  attn-wmma      hd64/8h   in=64    rows=32  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd64/8h out=512    in=64    rows=48  row=47  IDENTICAL (24576 values)
+  attn-wmma      hd64/8h   in=64    rows=48  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd64/8h out=512    in=200   rows=16  row=15  IDENTICAL (8192 values)
+  attn-wmma      hd64/8h   in=200   rows=16  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd64/8h out=512    in=200   rows=32  row=31  IDENTICAL (16384 values)
+  attn-wmma      hd64/8h   in=200   rows=32  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd64/8h out=512    in=200   rows=48  row=47  IDENTICAL (24576 values)
+  attn-wmma      hd64/8h   in=200   rows=48  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd128/16h out=2048   in=64    rows=16  row=15  IDENTICAL (32768 values)
+  attn-wmma      hd128/16h in=64    rows=16  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd128/16h out=2048   in=64    rows=32  row=31  IDENTICAL (65536 values)
+  attn-wmma      hd128/16h in=64    rows=32  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd128/16h out=2048   in=64    rows=48  row=47  IDENTICAL (98304 values)
+  attn-wmma      hd128/16h in=64    rows=48  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd128/16h out=2048   in=200   rows=16  row=15  IDENTICAL (32768 values)
+  attn-wmma      hd128/16h in=200   rows=16  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd128/16h out=2048   in=200   rows=32  row=31  IDENTICAL (65536 values)
+  attn-wmma      hd128/16h in=200   rows=32  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd128/16h out=2048   in=200   rows=48  row=47  IDENTICAL (98304 values)
+  attn-wmma      hd128/16h in=200   rows=48  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd256/16h out=4096   in=64    rows=16  row=15  IDENTICAL (65536 values)
+  attn-wmma      hd256/16h in=64    rows=16  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd256/16h out=4096   in=64    rows=32  row=31  IDENTICAL (131072 values)
+  attn-wmma      hd256/16h in=64    rows=32  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd256/16h out=4096   in=64    rows=48  row=47  IDENTICAL (196608 values)
+  attn-wmma      hd256/16h in=64    rows=48  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd256/16h out=4096   in=200   rows=16  row=15  IDENTICAL (65536 values)
+  attn-wmma      hd256/16h in=200   rows=16  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd256/16h out=4096   in=200   rows=32  row=31  IDENTICAL (131072 values)
+  attn-wmma      hd256/16h in=200   rows=32  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd256/16h out=4096   in=200   rows=48  row=47  IDENTICAL (196608 values)
+  attn-wmma      hd256/16h in=200   rows=48  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd512/8h out=4096   in=64    rows=16  row=15  IDENTICAL (65536 values)
+  attn-wmma      hd512/8h  in=64    rows=16  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd512/8h out=4096   in=64    rows=32  row=31  IDENTICAL (131072 values)
+  attn-wmma      hd512/8h  in=64    rows=32  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd512/8h out=4096   in=64    rows=48  row=47  IDENTICAL (196608 values)
+  attn-wmma      hd512/8h  in=64    rows=48  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd512/8h out=4096   in=200   rows=16  row=15  IDENTICAL (65536 values)
+  attn-wmma      hd512/8h  in=200   rows=16  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd512/8h out=4096   in=200   rows=32  row=31  IDENTICAL (131072 values)
+  attn-wmma      hd512/8h  in=200   rows=32  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd512/8h out=4096   in=200   rows=48  row=47  IDENTICAL (196608 values)
+  attn-wmma      hd512/8h  in=200   rows=48  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd256/w64 out=4096   in=64    rows=16  row=15  IDENTICAL (65536 values)
+  attn-wmma      hd256/w64 in=64    rows=16  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd256/w64 out=4096   in=64    rows=32  row=31  IDENTICAL (131072 values)
+  attn-wmma      hd256/w64 in=64    rows=32  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd256/w64 out=4096   in=64    rows=48  row=47  IDENTICAL (196608 values)
+  attn-wmma      hd256/w64 in=64    rows=48  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd256/w64 out=4096   in=200   rows=16  row=15  IDENTICAL (65536 values)
+  attn-wmma      hd256/w64 in=200   rows=16  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+  attn-wmma      hd256/w64 out=4096   in=200   rows=32  row=31  IDENTICAL (131072 values)
+  attn-wmma      hd256/w64 in=200   rows=32  VACUOUS: the matrix-core arm produced the bit-exact ke
+GATE FAILED: 30 check(s) outside tolerance, or NaN/inf, or a logits_topk mismatch, or an int8 K/V arm that is not chunk-invariant
+rnel's own output, so it never launched
+  attn-wmma      hd256/w64 out=4096   in=200   rows=48  row=47  IDENTICAL (196608 values)
+  attn-wmma      hd256/w64 in=200   rows=48  VACUOUS: the matrix-core arm produced the bit-exact kernel's own output, so it never launched
+
+30 of 30 matrix-core arms change with the row-tile split. A 16-row tile's arithmetic must not depend on how many tiles shared its launch: that is what makes the fast rung chunk-invariant without being decode-identical.
+
+int8 K/V (row = kv_dim + one f32 per 32 values): cache bytes per append arity, then attention per call:
+  kv_append-i8   hd128/16h rows=2   row_bytes=288   IDENTICAL (576 bytes)
+  kv_append-i8   hd128/16h rows=4   row_bytes=288   IDENTICAL (1152 bytes)
+  kv_append-i8   hd128/16h rows=8   row_bytes=288   IDENTICAL (2304 bytes)
+  attn-i8        hd128/16h out=2048   in=64    rows=2   row=1   IDENTICAL (4096 values)
+  attn-i8        hd128/16h out=2048   in=64    rows=4   row=3   IDENTICAL (8192 values)
+  attn-i8        hd128/16h out=2048   in=64    rows=8   row=7   IDENTICAL (16384 values)
+  attn-i8        hd128/16h out=2048   in=200   rows=2   row=1   IDENTICAL (4096 values)
+  attn-i8        hd128/16h out=2048   in=200   rows=4   row=3   IDENTICAL (8192 values)
+  attn-i8        hd128/16h out=2048   in=200   rows=8   row=7   IDENTICAL (16384 values)
+  kv_append-i8   hd256/16h rows=2   row_bytes=576   IDENTICAL (1152 bytes)
+  kv_append-i8   hd256/16h rows=4   row_bytes=576   IDENTICAL (2304 bytes)
+  kv_append-i8   hd256/16h rows=8   row_bytes=576   IDENTICAL (4608 bytes)
+  attn-i8        hd256/16h out=4096   in=64    rows=2   row=1   IDENTICAL (8192 values)
+  attn-i8        hd256/16h out=4096   in=64    rows=4   row=3   IDENTICAL (16384 values)
+  attn-i8        hd256/16h out=4096   in=64    rows=8   row=7   IDENTICAL (32768 values)
+  attn-i8        hd256/16h out=4096   in=200   rows=2   row=1   IDENTICAL (8192 values)
+  attn-i8        hd256/16h out=4096   in=200   rows=4   row=3   IDENTICAL (16384 values)
+  attn-i8        hd256/16h out=4096   in=200   rows=8   row=7   IDENTICAL (32768 values)
+  kv_append-i8   hd64/8h rows=2   row_bytes=144   IDENTICAL (288 bytes)
+  kv_append-i8   hd64/8h rows=4   row_bytes=144   IDENTICAL (576 bytes)
+  kv_append-i8   hd64/8h rows=8   row_bytes=144   IDENTICAL (1152 bytes)
+  attn-i8        hd64/8h out=512    in=64    rows=2   row=1   IDENTICAL (1024 values)
+  attn-i8        hd64/8h out=512    in=64    rows=4   row=3   IDENTICAL (2048 values)
+  attn-i8        hd64/8h out=512    in=64    rows=8   row=7   IDENTICAL (4096 values)
+  attn-i8        hd64/8h out=512    in=200   rows=2   row=1   IDENTICAL (1024 values)
+  attn-i8        hd64/8h out=512    in=200   rows=4   row=3   IDENTICAL (2048 values)
+  attn-i8        hd64/8h out=512    in=200   rows=8   row=7   IDENTICAL (4096 values)
+
+0 of the (kernel, rows) cases are not bit-identical to the decode row. A case that differs here is a case where a prefill or a speculative verify writes different bytes than a decode step for the same input, so the model's text cannot be chunk-invariant on top of it.
+
+int8 K/V: 27 of 27 arms identical -- a chunked prefill and a decode step agree on the cache bytes and on the attention output for the same input.

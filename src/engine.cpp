@@ -4829,6 +4829,10 @@ bool Engine::forward_core(const i32 *toks, i32 n, i32 pos0, LogitMode mode) {
                          static_cast<const i32 *>(ws_rexp_));
             norm_bias_add(static_cast<f32 *>(ws_xn_), L.attn_norm_bias, n, n_embd_);
         }
+        // The projection input itself: the q/k/v group reads this row, and a
+        // 1-ulp norm difference and a 1-ulp GEMM difference are indistinguishable
+        // from attn.q alone. Dump the shared input so a bisect can name which.
+        dump_row("attn.xn", l, ws_xn_, n_embd_, n);
 
         if (L.gdn) {
             if (L.lfm_conv) {

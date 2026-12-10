@@ -337,6 +337,16 @@ __device__ __forceinline__ f32 d_wave_reduce_sum(f32 v) {
     return v;
 }
 
+// The same tree as one compiled function, for the decode GEMM ladder. The
+// fused group and gemv() must land on the same bits, and inlining the tree at
+// two call sites lets the optimizer pick two different add schedules around
+// the shuffles; a noinline body removes that degree of freedom.
+__device__ __noinline__ f32 d_wave_reduce_sum_shared(f32 v) {
+#pragma unroll
+    for (int off = kWaveSize / 2; off > 0; off >>= 1) v += __shfl_xor(v, off);
+    return v;
+}
+
 __device__ __forceinline__ f32 d_wave_reduce_max(f32 v) {
 #pragma unroll
     for (int off = kWaveSize / 2; off > 0; off >>= 1)

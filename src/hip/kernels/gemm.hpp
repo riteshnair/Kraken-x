@@ -91,7 +91,7 @@ __global__ void __launch_bounds__(THREADS)
     for (int c = lane; c < nch; c += 32)
         part += dot_chunks(wt, wrow, x, c, c + 1);
 
-    part = d_wave_reduce_sum(part);
+    part = d_wave_reduce_sum_shared(part);
     if (lane == 0) {
         if (ACC) {
             // The folded destination is the residual stream, which may be
@@ -155,7 +155,7 @@ __global__ void __launch_bounds__(THREADS)
     f32 part = 0.0f;
     for (int c = lane; c < nch; c += 32)
         part += dot_chunks(p[k].wt, wrow, x, c, c + 1);
-    part = d_wave_reduce_sum(part);
+    part = d_wave_reduce_sum_shared(part);
     if (lane == 0) p[k].out[row] = static_cast<_Float16>(part);
 }
 
@@ -207,7 +207,7 @@ __global__ void __launch_bounds__(THREADS)
 
 #pragma unroll
     for (int t = 0; t < M; t++) {
-        part[t] = d_wave_reduce_sum(part[t]);
+        part[t] = d_wave_reduce_sum_shared(part[t]);
         if (lane == 0)
             out[static_cast<i64>(t) * n_out + row] = static_cast<_Float16>(part[t]);
     }
@@ -243,7 +243,7 @@ __global__ void __launch_bounds__(THREADS)
     for (int c = lane; c < nch; c += 32)
         part += dot_chunks(wt, wrow, xr, c, c + 1);
 
-    part = d_wave_reduce_sum(part);
+    part = d_wave_reduce_sum_shared(part);
     if (lane == 0)
         out[static_cast<i64>(warp) * n_out + row] = static_cast<_Float16>(part);
 }
@@ -312,7 +312,7 @@ __global__ void __launch_bounds__(THREADS)
         for (int c = lane; c < nch; c += 32)
             part += dot_chunks(wt, wrow, xr, c, c + 1);
 
-        part = d_wave_reduce_sum(part);
+        part = d_wave_reduce_sum_shared(part);
         if (lane == 0)
             out[xr_row * n_out + row] = static_cast<_Float16>(part);
     }

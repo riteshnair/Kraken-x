@@ -469,9 +469,13 @@ __global__ void __launch_bounds__(kAttnDecThreads)
     for (int w = 0; w < kAttnDecWarps; w++) mstar = fmaxf(mstar, sh_m[w]);
 
     const f32 aw = __expf(m - mstar);
-    f32 *slot = sh_o + (warp * kWaveSize + lane) * VPT;
+    // Channel-major: lane L sits on bank L, so the publish and the merge's LDS
+    // reads are conflict-free on RDNA2's 64 4-byte banks. Lane-major put
+    // consecutive lanes VPT floats apart (a 4-way conflict at VPT=4); the
+    // values are identical, only the addresses move.
+    f32 *slot = sh_o + warp * kWaveSize + lane;
 #pragma unroll
-    for (int e = 0; e < VPT; e++) slot[e] = acc[e] * aw;
+    for (int e = 0; e < VPT; e++) slot[e * kAttnDecThreads] = acc[e] * aw;
     if (lane == 0) sh_l[warp] = l * aw;
     __syncthreads();
 
@@ -482,9 +486,9 @@ __global__ void __launch_bounds__(kAttnDecThreads)
 #pragma unroll
     for (int w = 0; w < kAttnDecWarps; w++) {
         lt += sh_l[w];
-        const f32 *s2 = sh_o + (w * kWaveSize + lane) * VPT;
+        const f32 *s2 = sh_o + w * kWaveSize + lane;
 #pragma unroll
-        for (int e = 0; e < VPT; e++) ot[e] += s2[e];
+        for (int e = 0; e < VPT; e++) ot[e] += s2[e * kAttnDecThreads];
     }
 
     // Sink at the merged max, once per head -- never inside the warp loop or
@@ -1828,9 +1832,13 @@ __global__ void __launch_bounds__(kAttnDecThreads)
     for (int w = 0; w < kAttnDecWarps; w++) mstar = fmaxf(mstar, sh_m[w]);
 
     const f32 aw = __expf(m - mstar);
-    f32 *slot = sh_o + (warp * kWaveSize + lane) * VPT;
+    // Channel-major: lane L sits on bank L, so the publish and the merge's LDS
+    // reads are conflict-free on RDNA2's 64 4-byte banks. Lane-major put
+    // consecutive lanes VPT floats apart (a 4-way conflict at VPT=4); the
+    // values are identical, only the addresses move.
+    f32 *slot = sh_o + warp * kWaveSize + lane;
 #pragma unroll
-    for (int e = 0; e < VPT; e++) slot[e] = acc[e] * aw;
+    for (int e = 0; e < VPT; e++) slot[e * kAttnDecThreads] = acc[e] * aw;
     if (lane == 0) sh_l[warp] = l * aw;
     __syncthreads();
 
@@ -1841,9 +1849,9 @@ __global__ void __launch_bounds__(kAttnDecThreads)
 #pragma unroll
     for (int w = 0; w < kAttnDecWarps; w++) {
         lt += sh_l[w];
-        const f32 *s2 = sh_o + (w * kWaveSize + lane) * VPT;
+        const f32 *s2 = sh_o + w * kWaveSize + lane;
 #pragma unroll
-        for (int e = 0; e < VPT; e++) ot[e] += s2[e];
+        for (int e = 0; e < VPT; e++) ot[e] += s2[e * kAttnDecThreads];
     }
 
     const f32 inv = lt > 0.0f ? 1.0f / lt : 0.0f;
