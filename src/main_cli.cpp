@@ -197,6 +197,8 @@ void usage() {
         "usage: kraken --model model.gguf [options]\n\n"
         "  --prompt STR          prompt to complete; an empty value still counts\n"
         "                        as given (omit the flag for interactive)\n"
+        "  --prompt-file FILE    read the prompt from FILE instead (a long prompt\n"
+        "                        is past the OS command line's length limit)\n"
         "  --max-tokens N        tokens to generate (default 256)\n"
         "  --ctx N               KV capacity in tokens (default 4096)\n"
         "  --chunk N             prefill batch size (default 512)\n"
@@ -554,6 +556,25 @@ bool parse(int argc, char **argv, Args *a) {
         if (f == "--model" || f == "-m") a->model = next("--model");
         else if (f == "--prompt" || f == "-p") {
             a->prompt = next("--prompt");
+            a->prompt_given = true;
+        }
+        else if (f == "--prompt-file") {
+            // A prompt longer than the OS command line can carry (Windows caps
+            // argv at 32767 characters, about 7k tokens of English) has to come
+            // from a file. Long-context measurements are the reason this exists:
+            // at 32k context the prompt is four times the limit.
+            const std::string path = next("--prompt-file");
+            std::FILE *pf = std::fopen(path.c_str(), "rb");
+            if (!pf) {
+                std::fprintf(stderr, "kraken: --prompt-file: cannot open %s\n", path.c_str());
+                std::exit(2);
+            }
+            std::string text;
+            char buf[65536];
+            size_t got = 0;
+            while ((got = std::fread(buf, 1, sizeof buf, pf)) > 0) text.append(buf, got);
+            std::fclose(pf);
+            a->prompt = text;
             a->prompt_given = true;
         }
         else if (f == "--system") a->system = next("--system");

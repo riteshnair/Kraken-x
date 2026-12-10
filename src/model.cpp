@@ -3716,8 +3716,42 @@ bool Model::load(Backend &be, const std::string &path, std::string *err) {
                     auto load_host = [&](const char *suffix, i64 want,
                                         std::vector<f32> &out) -> bool {
                         const std::string fmt = std::string("blk.%d.") + suffix;
-                        const std::string tname = blk_key(fmt.c_str(), l);
+                        std::string tname = blk_key(fmt.c_str(), l);
                         const GgufTensor *t = gguf_.tensor(tname);
+                        if (!t) {
+                            // DS4 exports disagree on these names. llama.cpp's
+                            // converter writes attn_compressor_wkv/wgate and
+                            // indexer_compressor_wkv/wgate with flat
+                            // indexer_proj / indexer_attn_q_b; the imatrix
+                            // export of the same model writes attn_compressor_kv
+                            // / _gate and the indexer's own projections with a
+                            // dot (indexer.proj / indexer.attn_q_b). Same
+                            // tensors, same shapes, so this is a rename and not
+                            // a graph change -- and the element-count check
+                            // below still has to pass on whichever name lands.
+                            static const char *const kAlias[][2] = {
+                                {"attn_compressor_wkv.weight",
+                                 "attn_compressor_kv.weight"},
+                                {"attn_compressor_wgate.weight",
+                                 "attn_compressor_gate.weight"},
+                                {"indexer_compressor_wkv.weight",
+                                 "indexer_compressor_kv.weight"},
+                                {"indexer_compressor_wgate.weight",
+                                 "indexer_compressor_gate.weight"},
+                                {"indexer_proj.weight", "indexer.proj.weight"},
+                                {"indexer_attn_q_b.weight",
+                                 "indexer.attn_q_b.weight"},
+                            };
+                            for (const auto &alias : kAlias) {
+                                if (std::strcmp(suffix, alias[0]) != 0) continue;
+                                const std::string alt = blk_key(
+                                    (std::string("blk.%d.") + alias[1]).c_str(), l);
+                                if ((t = gguf_.tensor(alt)) != nullptr) {
+                                    tname = alt;
+                                    break;
+                                }
+                            }
+                        }
                         if (!t) {
                             e = "layer " + std::to_string(l) +
                                 " compresses with ratio " + std::to_string(ratio) +

@@ -1198,6 +1198,13 @@ constexpr ArchSpec kTable[] = {
         // llama.cpp marks k2-horizon's wqkv_gate TENSOR_NOT_REQUIRED, so an
         // ablated export is a legitimate file and must load ungated.
         s.attn_gate_optional = true;
+        // The gate is projected from the pre-attention row to ONE VALUE PER
+        // ELEMENT of the attention row, not one per head: the 36B-A4B file
+        // carries a 4096-wide `attn_gate` against 32 heads x 128 head_dim.
+        // Width is the only thing that distinguishes the two graphs under one
+        // tensor name (muse-glimmer is the other wide family), so the spec has
+        // to say which this is instead of letting the loader reject the file.
+        s.attn_gate_wide = true;
         return s;
     }(),
     // MiniMax's sparse-attention MoE. Listed rather than left to the fallback
