@@ -5677,11 +5677,23 @@ bool Engine::mtp_pin_experts() {
     // asked for, and KRK_MTP_PIN only forces it for a run that has the block
     // loaded without probing. The old A/B wash was measured on a host/model
     // where the block's share was small; here the alternative is a refusal.
+    // KRK_MTP_PIN=0 is the explicit off-arm (a CPU-tier run may not want a pin,
+    // and the test suite exercises exactly that).
     static const bool env_on = [] {
         const char *e = std::getenv("KRK_MTP_PIN");
         return e && e[0] == '1';
     }();
-    const bool wanted = env_on || mtp_probe_ || mtp_spec_;
+    static const bool env_off = [] {
+        const char *e = std::getenv("KRK_MTP_PIN");
+        return e && e[0] == '0' && e[1] == 0;
+    }();
+    // The pin is a device-VRAM operation. The CPU/NPU tiers address host memory
+    // directly and their expert cache is already host-resident; pinning there
+    // is not a residency win, and it broke the synthetic qwen4 head (NaN logits
+    // on the CPU arm, 17/17 with KRK_MTP_PIN=0).
+    const bool device_tier = be_ && be_->kind() == BackendKind::HIP;
+    const bool wanted =
+        device_tier && !env_off && (env_on || mtp_probe_ || mtp_spec_);
     if (!wanted) return false;
     const MtpBlock &m = model_.mtp();
     std::string why;
