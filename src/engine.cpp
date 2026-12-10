@@ -3006,20 +3006,40 @@ bool Engine::init(Backend *be, const EngineConfig &cfg, std::string *err) {
     if (dev_ptr() && be_ && be_->has_device_memory()) {
         const ModelConfig &mc = model_.cfg();
         if (mc.is_moe && mc.n_expert > 0 && mc.n_layer > 0) {
-            std::vector<i32> all(static_cast<size_t>(mc.n_expert));
-            for (i32 i = 0; i < mc.n_expert; i++)
-                all[static_cast<size_t>(i)] = i;
+            // Ranked when a scan exists: the VRAM slots must hold the experts
+            // the routers actually pick, or the budget is spent on index order.
+            const auto order = load_expert_index();
+            std::vector<std::vector<i32>> per(static_cast<size_t>(mc.n_layer));
+            if (!order.empty()) {
+                for (const auto &le : order)
+                    if (le.first >= 0 && le.first < mc.n_layer)
+                        per[static_cast<size_t>(le.first)].push_back(le.second);
+            }
+            const size_t cap = 128;  // per layer; the byte budget refuses the rest
+            std::vector<i32> all;
+            if (order.empty()) {
+                all.resize(static_cast<size_t>(mc.n_expert));
+                for (i32 i = 0; i < mc.n_expert; i++)
+                    all[static_cast<size_t>(i)] = i;
+            }
             size_t got = 0;
             for (i32 l = 0; l < mc.n_layer && got < 4096; l++) {
                 const LayerWeights &L = model_.layers()[static_cast<size_t>(l)];
                 if (!L.experts.present()) continue;
-                got += model_.experts().promote_batch(
-                    L.experts, l, all.data(), mc.n_expert);
+                if (!per[static_cast<size_t>(l)].empty()) {
+                    const int n = static_cast<int>(std::min(
+                        per[static_cast<size_t>(l)].size(), cap));
+                    got += model_.experts().promote_batch(
+                        L.experts, l, per[static_cast<size_t>(l)].data(), n);
+                } else {
+                    got += model_.experts().promote_batch(
+                        L.experts, l, all.data(), mc.n_expert);
+                }
             }
             if (got)
                 KRK_INFO("device dispatch: promoted %zu expert(s) into the free "
-                         "device budget before publishing",
-                         got);
+                         "device budget before publishing%s",
+                         got, order.empty() ? "" : " (ranked by the expert index)");
         }
     }
 
