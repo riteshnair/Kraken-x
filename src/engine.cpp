@@ -15561,6 +15561,42 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
     if (moe_predict_enabled_) moe_predictor_.reset();
     moe_predict_ids_.clear();
 
+    // One invisible forward, once per process, so the caller's first token
+    // does not pay the cold pass. Measured in-process (--bench-repeats) on
+    // Qwen4-35B: the same 55-token prompt prefilled at 60.6 tok/s first and
+    // 80.3/80.1 on the repeats, and a 1-token prompt read 60 ms against a
+    // 41 ms decode step. Skipped for diffusion (it has no causal first pass
+    // to warm) and under KRK_NO_WARMUP=1 (the A/B arm).
+    static const bool no_warmup = [] {
+        const char *e = std::getenv("KRK_NO_WARMUP");
+        return e && e[0] == '1';
+    }();
+    if (!warmed_ && !no_warmup && !model_.cfg().diffusion) {
+        warmed_ = true;
+        const i32 dummy = n_vocab_ > 1 ? 1 : 0;
+        if (forward(&dummy, 1, 0, true)) {
+            be_->sync();
+            kv_pos_ = 0;
+            mtp_fed_ = 0;
+            if (model_.is_recurrent()) recurrent_reset();
+            if (!comp_nblocks_.empty()) compressed_reset();
+            if (moe_predict_enabled_) moe_predictor_.reset();
+            moe_predict_ids_.clear();
+            if (ple_active_) {
+                ple_seq_.clear();
+                if (ple_state_ && ple_hist_ > 0)
+                    be_->fill0(ple_state_,
+                               static_cast<size_t>(model_.cfg().n_layer) *
+                                   ple_hist_ * hc_.lane_width() *
+                                   be_->act_size());
+            }
+        } else {
+            // A warmup that fails must not poison the run: the real prefill
+            // retries the same shape and reports the refusal on its own.
+            forward_error_.clear();
+        }
+    }
+
     // ---- tokenize ---------------------------------------------------------
     // Timed inside Tokenizer::encode, which covers every caller.
     std::vector<i32> ids;
@@ -15631,7 +15667,12 @@ bool Engine::generate(const GenerateParams &p, GenerateResult *res) {
         res->decode_steps = decode_steps;
         return ok;
     }
-    if (mtp_spec_ && !p.sampler.greedy)
+    // `--temp 0` IS greedy (the CLI's own help says so, and the sampler's
+    // `sampled` test in the draft-head path already reads it that way: !greedy
+    // && temp > 0). Testing only the flag made `--temp 0 --mtp-spec` decode
+    // without the block and print the "sampling runs without the block"
+    // warning at temperature zero.
+    if (mtp_spec_ && !p.sampler.greedy && p.sampler.temp > 0.0f)
         KRK_WARN("MTP speculation is greedy-only; sampling runs without the block");
     else if (mtp_spec_ && model_.is_recurrent() && !mtp_rec_snap_)
         KRK_WARN("MTP speculation needs a recurrent-state snapshot for this "

@@ -903,6 +903,30 @@ public:
     virtual void gemm(void *out, const void *x, const void *w, DType wt,
                       i64 n_out, i64 n_in, i64 rows) = 0;
 
+    // Several projections off ONE activation row. Every part shares `x` and
+    // `n_in`; each names its own output, weight and row count. This is the
+    // shape a fused checkpoint produces when one weight is split by output
+    // channel (qwen4's GDN tensor is [z | xBC | dt] of a single matrix), where
+    // N gemm() calls would each re-read the same row.
+    //
+    // The default is the honest loop: a backend with no batched mat-vec behaves
+    // exactly as if it had never been asked. The HIP backend issues one launch
+    // over the concatenated rows for the decode row, and falls back here for
+    // `rows > 1` (a prefill chunk is a batch GEMM, and splitting it by output
+    // region is a weight-reread problem, not a launch-count one).
+    struct GemmPart {
+        void *out;
+        const void *w;
+        DType wt;
+        i64 n_out;
+    };
+    virtual void gemm_multi(const GemmPart *parts, int n, const void *x,
+                            i64 n_in, i64 rows) {
+        for (int i = 0; i < n; i++)
+            gemm(parts[i].out, x, parts[i].w, parts[i].wt, parts[i].n_out, n_in,
+                 rows);
+    }
+
     // Can this backend's GEMM address a CONTRACTION of `k` columns? The CPU
     // reference walks any k; a kernel that vectorizes K in fixed chunks can
     // only take multiples of that chunk, and the answer has to be asked BEFORE

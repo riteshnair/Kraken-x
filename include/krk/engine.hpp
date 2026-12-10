@@ -1325,6 +1325,19 @@ private:
     i64 kv_pos_ = 0;
     i64 chunk_ = 1;
 
+    // ---- first-call warmup ------------------------------------------------
+    // The first forward in a process pays for the first launch of every
+    // kernel and for the lazily sized host-side scratch. Measured on
+    // Qwen4-35B with --bench-repeats (same prompt, one process):
+    //   pass 1   prefill 55 tok in 907.8 ms (60.6 tok/s), decode 24.1
+    //   pass 2   prefill 55 tok in 685.1 ms (80.3 tok/s), decode 26.0
+    //   pass 3   prefill 55 tok in 687.0 ms (80.1 tok/s), decode 26.3
+    // and a 1-token prompt read 60 ms against a 41 ms decode step. It is a
+    // property of the process, not of the prompt, so it is paid once here on
+    // a token the caller never sees, and the state it touched is reset before
+    // the real prefill. `KRK_NO_WARMUP=1` keeps the cold first pass for an A/B.
+    bool warmed_ = false;
+
     // ---- nextn (MTP) probe state (allocated only when asked for) ----------
     // The block attends over the prompt, so the capture is per position -- one
     // row is not enough to judge it. Its KV is its own plane pair: sharing the

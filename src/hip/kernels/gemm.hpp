@@ -112,6 +112,53 @@ __global__ void __launch_bounds__(THREADS)
     }
 }
 
+// ------------------------------------------------------------- gemv_multi --
+//
+// One activation row, several output matrices. qwen4exp's GDN input is ONE
+// weight tensor [n_embd, 10304] whose output channels are three regions
+// (z 4096 | xBC 6144 | dt 64), and the decode path used to issue one launch
+// per region. The regions share the activation row and the contraction, so a
+// single launch over the concatenated output rows does the same work.
+//
+// Bit-identical to N gemv_kernel launches, not merely close: every output row
+// is still one warp, chunks lane, lane+32, ..., one wave reduction, and the
+// (part, row) decomposition changes only WHICH warp owns a row -- never the
+// per-row order. That is the same argument the M-column ladder makes, applied
+// to separate matrices instead of separate columns.
+struct GemvPart {
+    const u8 *w;
+    int wt;
+    i64 n_out;
+    size_t row_bytes;
+    _Float16 *out;
+};
+
+template <int THREADS>
+__global__ void __launch_bounds__(THREADS)
+    gemv_multi_kernel(GemvPart p0, GemvPart p1, GemvPart p2, GemvPart p3,
+                      int np, i64 total_rows, i64 n_in,
+                      const _Float16 *__restrict__ x) {
+    const i64 gid = static_cast<i64>(blockIdx.x) * (THREADS / 32) +
+                    static_cast<i64>(threadIdx.x >> 5);
+    if (gid >= total_rows) return;
+    const GemvPart p[4] = {p0, p1, p2, p3};
+    int k = 0;
+    i64 row = gid;
+    while (k < np && row >= p[k].n_out) {
+        row -= p[k].n_out;
+        k++;
+    }
+    if (k >= np) return;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int nch = static_cast<int>(n_in / 32);
+    const u8 *wrow = p[k].w + static_cast<size_t>(row) * p[k].row_bytes;
+    f32 part = 0.0f;
+    for (int c = lane; c < nch; c += 32)
+        part += dot_chunks(p[k].wt, wrow, x, c, c + 1);
+    part = d_wave_reduce_sum(part);
+    if (lane == 0) p[k].out[row] = static_cast<_Float16>(part);
+}
+
 // ------------------------------------------------------------------ gemv_m --
 //
 // A shape ladder, not a GEMM. `rows == 1` was a GEMV and `rows > 1` was the

@@ -3551,6 +3551,48 @@ public:
         }
     }
 
+    // Several projections off one activation row (backend.hpp, GemmPart). The
+    // decode row runs one launch over the concatenated output rows, each of
+    // which is gemv_kernel's exact per-row arithmetic; a chunk (rows > 1) takes
+    // the loop, because a prefill GEMM wants the weight re-read once per chunk,
+    // which the N calls already do.
+    void gemm_multi(const GemmPart *parts, int n, const void *x, i64 n_in,
+                    i64 rows) override {
+        if (n <= 0) return;
+        if (n == 1) {
+            gemm(parts[0].out, x, parts[0].w, parts[0].wt, parts[0].n_out, n_in,
+                 rows);
+            return;
+        }
+        bool batched = rows == 1 && n <= 4 && (n_in & 31) == 0;
+        for (int i = 0; batched && i < n; i++)
+            batched = parts[i].n_out > 0;
+        if (!batched) {
+            for (int i = 0; i < n; i++)
+                gemm(parts[i].out, x, parts[i].w, parts[i].wt, parts[i].n_out,
+                     n_in, rows);
+            return;
+        }
+        KRK_TIME_OP("gemm_multi");
+        GemvPart gp[4];
+        for (int i = 0; i < 4; i++) gp[i] = GemvPart{nullptr, 0, 0, 0, nullptr};
+        i64 total = 0;
+        for (int i = 0; i < n; i++) {
+            gp[i].w = static_cast<const u8 *>(parts[i].w);
+            gp[i].wt = static_cast<int>(parts[i].wt);
+            gp[i].n_out = parts[i].n_out;
+            gp[i].row_bytes = dtype_row_bytes(parts[i].wt, n_in);
+            gp[i].out = static_cast<_Float16 *>(parts[i].out);
+            total += parts[i].n_out;
+        }
+        gemv_multi_kernel<256><<<static_cast<unsigned>((total + 7) / 8), 256>>>(
+            gp[0], gp[1], gp[2], gp[3], n, total, n_in,
+            static_cast<const _Float16 *>(x));
+        krk_op_scope.retag("gemm(gemv_multi)");
+        krk_op_scope.bytes(dtype_row_bytes(parts[0].wt, n_in) *
+                           static_cast<i64>(total));
+    }
+
     bool gemm_group(void *const out[], const void *x,
                     const void *const w[], DType wt,
                     const i64 n_out[], i64 n_in, int n_mat,
