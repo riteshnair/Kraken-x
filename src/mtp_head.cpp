@@ -336,9 +336,14 @@ bool Model::load_mtp_hf_block(Gguf &g, const std::string &origin,
     }
     if (n_expert <= 0 || n_ff_exp <= 0)
         return fail("the routed bank has no experts");
-    if (n_embd_t != static_cast<i64>(cfg_.n_embd))
-        return fail("the routed bank is " + std::to_string(n_embd_t) +
+    if (n_embd_t != static_cast<i64>(cfg_.n_embd)) {
+        // Name the tensor: a head of another checkpoint is diagnosed by which
+        // row disagrees, and the width check is the first place it can.
+        const std::string bank_name =
+            gu ? gu->name : (sep_g ? sep_g->name : std::string("the routed bank"));
+        return fail(bank_name + " is " + std::to_string(n_embd_t) +
                     " wide and the trunk is " + std::to_string(cfg_.n_embd));
+    }
 
     // ---- required roles ----------------------------------------------------
     const struct {
