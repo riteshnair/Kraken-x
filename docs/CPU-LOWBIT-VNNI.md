@@ -686,3 +686,18 @@ implied GEMM rate. So the remaining prefill gap is the un-overlapped copy: the
 once inside the GEMM. Double-buffering expert i+1's copy under expert i's GEMM
 turns the sum into the max (~1.2 s off). That is the next change. Trace:
 docs/traces/q4k-dot-ceiling-2026-12-11.log.
+
+### Correction: the measured expert copy is ~1.5 s at 7 GB/s, not 3.4 s
+
+The engine prints [stats ] expert-path ... on every run, and it says the
+prefill copy is **1516-2003 ms** (10.6 GiB at ~7.0 GB/s, page-cache speed) on
+the runs of this session, not the ~3.4 s / 3.1 GB/s that the previous trace
+derived by subtracting components. That subtraction double-counted the
+decode-side rows in the tracked total. Corrected prefill budget at 6.87 s:
+rN 2.6 + MLA 1.3 + copy 1.52 + q6k/silu/f16 1.0 + alloc 0.04 = 6.46 s.
+
+So the copy/GEMM overlap is still the largest single item, but it is worth **at
+most ~1.5 s** (6.87 -> ~5.4 s, 44 tok/s), not 3.4 s, and it does not close the
+gap to llama's 55.06 by itself. MLA (1.3 s at 10.6% of peak) is the next, and
+rN is bounded by the AVX2 issue ceiling already measured. Trace:
+docs/traces/expert-copy-measured-2026-12-11.log.
