@@ -1,0 +1,43 @@
+Coherence investigation: qwen2 dense is incoherent in Kraken -- 2026-12-11
+
+TRIGGER: the user asked "coherence?". Checked, and the answer is no.
+
+  model (all qwen2, --cpu, greedy, "The capital of France is")
+  camne-1.5b      kraken: "the capitalCapital is the the the is is is the capital"
+                  llama : "The capital of France is Paris."
+  smolcode-1.5b   kraken: "Germany Italy. France is Germany. Germany. Germany..."
+  caden-sql-1.5b  kraken: "a capitalTheThesystemTheTheThesystemTheThe..."
+
+So it is not one file, it is the family path. llama.cpp is coherent on the SAME
+camne file, so the file is good and the difference is ours.
+
+WHAT IS RULED OUT, BY MEASUREMENT:
+
+  * tokenisation: "The capital of France is" -> [785, 6722, 315, 9625, 374],
+    one token per word, exactly as expected. The printer is not at fault either:
+    the top logit is id 279, and --tokens maps 279 to " the" (12095 is
+    " Paris"), so the FORWARD is wrong, not the detokeniser.
+  * the quant kernels: Q4_K oracle 3.69e-07, Q6_K oracle 5.77e-07 (limit 2e-5).
+  * every tier agrees: exact (KRK_CPU_DOT_EXACT=1), repack off, and the default
+    all predict id 279 first. A kernel bug would change with the kernel.
+  * the qwen2 q/k/v biases ARE implemented and fixture-tested
+    (tests:16703 "Qwen2's biases -- the family carries all three").
+  * the chat template is not the fix: --chat gives "YouYou.y you.You".
+  * the file is structurally standard qwen2: 28 layers, 12/2 heads, embd 1536,
+    ff 8960, rope base 1e6, eps 1e-6, tied output (no output.weight).
+
+WHAT REMAINS (the next place to look):
+  1. the output head: token_embd is Q6_K 151936x1536 and there is no
+     output.weight, so the head is a tied quantized embedding. The q6k_rN trace
+     shows only two shapes (8960->1536 and 1536->256), so the head does NOT go
+     through the traced grouped path -- its GEMM was never attributed.
+  2. the sampler: greedy over the same logits, so only if the head index mapping
+     is off (e.g., logits row order vs vocab order).
+
+CONSEQUENCE FOR THE OBJECTIVE: the 1.5B numbers this session (225.8 prefill /
+25.6 decode against llama 277.32 / 33.47) were measured on a model that is not
+generating coherent text. They are not a valid like-for-like, and "ensure
+coherence" is now the active blocker, ahead of any further speed work.
+
+Suite 8323/8323 at 22c16ce (the defect is not covered by a fixture that runs a
+real qwen2 file end to end).
