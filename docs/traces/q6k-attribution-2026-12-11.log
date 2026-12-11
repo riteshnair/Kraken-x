@@ -1,0 +1,34 @@
+Q6_K attribution: two shapes per layer -- measured 2026-12-11
+
+The 28 q6k_rN calls in one 505-token prefill are exactly two matrices per
+layer, traced with KRK_GEMM_TRACE=1 (env-gated, times the par_for):
+
+  shape (n_in -> n_out), 505 rows   nc   blocks/8thr   ms/call      GMAC/s
+  8960 -> 1536                      17       11.4       24.2-27.3    ~278
+  1536 -> 256                       64        4         1.1-1.8      ~142
+
+14 of each (the model has 14 Q6_K layers). The big shape is 14 x ~25 ms =
+~350 ms of the 471 ms q6k_rN component; the small one is ~20 ms.
+
+Two facts from this, both new:
+  * THE BIG SHAPE SCALES 4.0x (278 / 69.3 single-thread), not 3.3x -- the
+    aggregate 3.3x was diluted by the small shape, which cannot scale at all:
+    n_out=256 with nc=64 hands the pool FOUR column blocks for eight threads.
+    That is the +2% seen at KRK_CPU_GEMM_NC=16, and it is worth ~20 ms.
+  * The big shape at 4.0x is the real remainder. It is not memory (11.3 MB per
+    call, 25 ms) and not the tile (69.3 GMAC/s single-thread, flat to x32), so
+    it is the 11.4-block-per-thread imbalance plus whatever the grouped path
+    does per matrix: 1536/17 = 90.3 blocks, i.e. 11 blocks on 2 threads and 12
+    on the rest, a ~9% tail before anything else.
+
+The structural difference from Q4_K is now named too: Q6_K's matrices go
+through gemm_group (the grouped entry), Q4_K's through gemm (per matrix). The
+trace is attached to both; the gemm() one fired zero times, which is how that
+was established.
+
+Next, in order: (a) cap nc so n_out/nc >= 2*threads (the 256-wide matrix gets
+8+ blocks; ~20 ms), (b) make the grouped path's block split even when
+n_out/nc is not a multiple of the thread count (the 9% tail on the big shape).
+
+Suite unchanged (instrumentation only, compiled out when the env var is unset):
+8323/8323 at abf8c87.

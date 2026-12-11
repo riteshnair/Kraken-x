@@ -1997,6 +1997,14 @@ public:
             }();
             if (nc > 0) {
                 const i64 nblk = (n_cols + nc - 1) / nc;
+                // Attribution, not a guess: the q6k_rN component aggregates
+                // every Q6_K matrix, and its 3.3x thread scaling against Q4_K's
+                // 5.4x needs the SHAPE that is slow. KRK_GEMM_TRACE=1 prints
+                // one line per row-block GEMM with its wall time.
+                static const bool gtr = std::getenv("KRK_GEMM_TRACE") != nullptr;
+                const bool t6 = gtr && wt == DType::Q6_K && rows > 1;
+                const auto t0 = t6 ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point();
                 par_for(nblk, 1, flops, [&](i64 cb, i64 ce) {
                     std::vector<f32> wsc;
                     for (i64 c = cb; c < ce; c++) {
@@ -2061,6 +2069,18 @@ public:
                                     dot1(wb + static_cast<size_t>(o) * row_bytes, r, o);
                     }
                 });
+                if (t6) {
+                    const auto t1 = std::chrono::steady_clock::now();
+                    std::fprintf(stderr,
+                                 "gemm q6k n_in=%lld n_out=%lld rows=%lld "
+                                 "nc=%lld ms=%.3f\n",
+                                 static_cast<long long>(n_in),
+                                 static_cast<long long>(n_cols),
+                                 static_cast<long long>(rows),
+                                 static_cast<long long>(nc),
+                                 std::chrono::duration<double>(t1 - t0)
+                                         .count() * 1e3);
+                }
                 continue;
             }
             const i64 grain = std::max<i64>(8, std::min<i64>(256, n_cols / 8));
@@ -2557,6 +2577,10 @@ public:
                 // The activation pointers for the tile are hoisted out of the
                 // column loop so the compiler keeps them in registers.
                 const i64 nblk = (n_out + nc - 1) / nc;
+                static const bool gtr2 = std::getenv("KRK_GEMM_TRACE") != nullptr;
+                const bool t62 = gtr2 && wt == DType::Q6_K && rows > 1;
+                const auto t02 = t62 ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point();
                 par_for(nblk, 1, flops, [&](i64 cb, i64 ce) {
                     // One scale array for the whole column block: every output
                     // row's f32 block scales, converted and expanded to the
@@ -2642,6 +2666,18 @@ public:
                                          r, o);
                     }
                 });
+                if (t62) {
+                    const auto t1 = std::chrono::steady_clock::now();
+                    std::fprintf(stderr,
+                                 "gemmgroup q6k n_in=%lld n_out=%lld rows=%lld "
+                                 "nc=%lld ms=%.3f\n",
+                                 static_cast<long long>(n_in),
+                                 static_cast<long long>(n_out),
+                                 static_cast<long long>(rows),
+                                 static_cast<long long>(nc),
+                                 std::chrono::duration<double>(t1 - t02)
+                                         .count() * 1e3);
+                }
                 return;
             }
             const i64 grain = std::max<i64>(8, std::min<i64>(256, n_out / 8));
