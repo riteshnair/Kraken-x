@@ -1,0 +1,26 @@
+int8 KV attention: vectorise the per-key dot -- measured 2026-12-11
+
+The int8 arm dequantised per ELEMENT in scalar code:
+
+  kv = (f32)row[c] * sc[c/32];  dot += qh[i] * kv;
+
+with the scale constant over each 32-value block. Now accumulated 32 values at
+a time in f32 lanes (8 int8 -> 8 int32 -> 8 f32 -> fma), reduced once and
+multiplied by that block's scale, with a scalar fallback when a head base is
+not 32-aligned.
+
+  1.5B --cpu-wide, 505-token prompt, int8 KV (the new coherent default):
+    prefill  136.8 -> 167.4 / 166.4 / 169.8  (median 167.4, +22%)
+    decode    23.4 -> 24.4                    (median)
+  text unchanged: "Paris. Paris is the largest city in France and the second"
+  suite 8322/8322
+
+LARGER CONTEXT (user-requested), smolcode, 4041 tokens, ctx 4096:
+    f16     prefill 108.4 tok/s   decode 19.4   KV 224 MiB
+    int8    prefill  57.8 tok/s   decode 14.7   KV  63 MiB
+So at 4k the vec4 form is still 1.9x behind f16: it needs ~2 instructions per
+8 MAC (cvtepi8+cvtepi32+cvtps+fma) against f16's ~1 (load+fma). The next step is
+a FUSED int8 dot: quantise the query per 32 (once per query row, amortised over
+every key) and run maddubs+madd, which is 2 instructions per 32 MAC -- 4x fewer
+than f16 -- with the two scales folded per block. That is the change that makes
+the int8 cache both the smallest AND the fastest at long context.

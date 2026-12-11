@@ -490,6 +490,44 @@ __attribute__((target("avx2,fma,f16c"))) inline void mla_outproj_8x8(
 }
 
 //
+// int8 KV row against an f32 query. The row is signed bytes with ONE f32 scale
+// per 32 values, so the scale is constant across a block: accumulate q*w over
+// the block in f32 lanes, reduce once, then multiply by that block's scale.
+// The scalar form this replaces did `kv = (f32)row[c] * sc[c/32]` per element
+// (no vectorisation at all) and is what made the int8 cache cost 1.4x on
+// prefill (1.5B: 136.8 against f16's 192 tok/s at 505 tokens).
+#if defined(KRK_ATTN_AVX2)
+__attribute__((target("avx2,fma"))) inline f32 attn_dot_i8_scaled(
+    const i8 *w, const f32 *sc, const f32 *q, i64 n) {
+    f32 total = 0.0f;
+    i64 i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256 a = _mm256_setzero_ps();
+        for (int k = 0; k < 32; k += 8) {
+            const __m128i b8 = _mm_loadl_epi64(
+                reinterpret_cast<const __m128i *>(w + i + k));
+            a = _mm256_fmadd_ps(_mm256_loadu_ps(q + i + k),
+                                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b8)), a);
+        }
+        __m128 lo = _mm256_castps256_ps128(a);
+        __m128 hi = _mm256_extractf128_ps(a, 1);
+        lo = _mm_add_ps(lo, hi);
+        lo = _mm_hadd_ps(lo, lo);
+        lo = _mm_hadd_ps(lo, lo);
+        total += _mm_cvtss_f32(lo) * sc[i / 32];
+    }
+    for (; i < n; i++) total += q[i] * (static_cast<f32>(w[i]) * sc[i / 32]);
+    return total;
+}
+#else
+inline f32 attn_dot_i8_scaled(const i8 *w, const f32 *sc, const f32 *q, i64 n) {
+    f32 total = 0.0f;
+    for (i64 i = 0; i < n; i++)
+        total += q[i] * (static_cast<f32>(w[i]) * sc[i / 32]);
+    return total;
+}
+#endif
+
 // The obvious inner loop reloads q for each key, and that is the whole cost:
 // with 256-bit operands every FMA needs one load for k and one for q, so the
 // loop is load-port bound at twice the FMA count and the FMA units idle. q is
@@ -3441,13 +3479,18 @@ public:
                                                                     j_lo + j);
                                 const f32 *sc =
                                     reinterpret_cast<const f32 *>(row + kv_dim);
-                                f32 dot = 0.0f;
-                                for (i64 i = 0; i < d.hd; i++) {
-                                    const i64 c = base + i;
-                                    const f32 kv = static_cast<f32>(
-                                                       reinterpret_cast<const i8 *>(row)[c]) *
-                                                   sc[c / 32];
-                                    dot += qh[i] * kv;
+                                const i8 *wrow =
+                                    reinterpret_cast<const i8 *>(row) + base;
+                                f32 dot;
+                                if ((base & 31) == 0) {
+                                    dot = attn_dot_i8_scaled(
+                                        wrow, sc + base / 32, qh, d.hd);
+                                } else {
+                                    dot = 0.0f;
+                                    for (i64 i = 0; i < d.hd; i++)
+                                        dot += qh[i] *
+                                               (static_cast<f32>(wrow[i]) *
+                                                sc[(base + i) / 32]);
                                 }
                                 // Gemma 2's attention-logit bound, applied
                                 // where the score is formed (see
