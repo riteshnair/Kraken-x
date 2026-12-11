@@ -247,3 +247,23 @@ the eight-output-column repack (one `vpmaddwd` per two 32-value sub-blocks
 instead of one per sub-block, and one activation load feeding eight columns),
 which is what llama.cpp's `q4_Kx8` layout buys. The suite is 8,323/8,323;
 traces alongside the ones above.
+
+### Column block: 151 -> 64, and what is left
+
+The 128 KiB weight-block target gave 151 columns at n_in=1536, leaving the
+256-wide k/v projections with two blocks (two of twelve threads) at 165
+GFLOP/s. Capping the block at 64 columns (`131072 / row_bytes`, capped 64)
+gives those shapes 13 blocks: **k/v 2.41 -> 1.88 ms (+28%)**, gate unchanged
+at 673 GFLOP/s, and the 505-token prefill **149.7 -> 153.4 tok/s** (five runs,
+152.3-154.0). The split is output-element assignment only, so the result is
+bit-identical and the suite stays 8,323/8,323.
+
+The remaining target is structural. At 153.4 tok/s the engine executes the
+1.5B's ~1.55 TFLOP in 3.29 s = **471-497 GFLOP/s aggregate**; llama.cpp CPU
+pp512 does 1.58 TFLOP in 1.85 s = **~854 GFLOP/s**. Isolated, the q8_k Q4_K
+kernels already measure 575-700 GFLOP/s, so the gap cannot be closed by a
+better epilogue or block size. The eight-output-column repack is the next
+lever, but on the Q4_K share alone a 1.3x kernel lands near 200 tok/s, not
+277: it needs the q8_Kx4 activation interleave and the 4-value-lane shuffle
+kernel (one `vpmaddwd` per two sub-blocks instead of one per sub-block) to
+reach llama's madd ratio. That is the next change.

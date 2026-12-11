@@ -1592,7 +1592,7 @@ public:
                 }
                 if (n_cols < 2) return 0;
                 const i64 per = std::max<i64>(1, static_cast<i64>(row_bytes));
-                return std::max<i64>(16, std::min<i64>(512, 131072 / per));
+                return std::max<i64>(16, std::min<i64>(64, 131072 / per));
             }();
             if (nc > 0) {
                 const i64 nblk = (n_cols + nc - 1) / nc;
@@ -1969,7 +1969,7 @@ public:
                 // Aim a block's weights at a little under 128 KiB, which keeps
                 // the weight block in L2 while the activation tile stays in L1.
                 const i64 per = std::max<i64>(1, static_cast<i64>(row_bytes));
-                return std::max<i64>(16, std::min<i64>(512, 131072 / per));
+                return std::max<i64>(16, std::min<i64>(64, 131072 / per));
             }();
             const f64 flops = 2.0 * static_cast<f64>(rows) *
                               static_cast<f64>(n_out) * static_cast<f64>(n_in);
