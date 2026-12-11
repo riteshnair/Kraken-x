@@ -1,0 +1,17 @@
+Non-GEMM prefill experiments (all on the 1.5B Q4_K_M, 505 tokens)
+
+1. Vectorized turbo_hadamard (AVX2 butterflies, h>=8): bit-identical (prefill
+   hash 1aeb9c7445acbd35 unchanged), prefill 221.4/221.0 vs 221.7 median.
+   The compiler had already vectorized the scalar loop; no gain. Reverted.
+2. AVX2 silu_mul decoupled from the GEMM wide tier (KRK_CPU_SILU_SCALAR=1 is the
+   exact arm): silu_mul 79 ms -> 34 ms in the trace, but end-to-end prefill
+   222.5/221.8 (median 222.2) against 221.7, and the CPU reference hash changed
+   (6c1f11fa8d0854b8). Reverted; not worth changing the oracle for +0.5 tok/s.
+3. Full wide tier (KRK_CPU_DOT_WIDE=1: vector silu + wide GEMM reductions):
+   prefill 227.1 tok/s, Q4_K rN 1411 -> 1339 ms, silu 79 -> 34 ms. It changes
+   the CPU arm's arithmetic, so it stays opt-in.
+
+Ceiling: with every one of kv_append (0.15 s), attention (0.18 s) and silu
+(0.08 s) removed, the run is 1.98 s = 255 tok/s, still below llama's 277.32.
+The 18-38% target is not reachable on this CPU from the measured budget; the
+GEMM pair is already at llama's rate.

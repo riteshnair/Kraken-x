@@ -387,3 +387,19 @@ first-call warmup, which runs before the prefill timer (`KRK_NO_WARMUP=1`
 skips it); they are not part of `prefill_ms`. The GEMM pair is at llama's rate;
 the remaining 0.44 s is append/attention/activation, too small to close a 25%
 gap on its own.
+
+### The 0.44 s non-GEMM budget: measured, not recoverable
+
+Three attempts, all on the 1.5B/505:
+
+- **turbo_hadamard AVX2**: bit-identical (hash unchanged), prefill 221.4/221.0
+  against 221.7 — the compiler had already vectorized it.
+- **AVX2 silu_mul** decoupled from the GEMM tier: silu 79 -> 34 ms in the trace,
+  but end-to-end 222.5/221.8 and the CPU reference hash changed. Not adopted.
+- **KRK_CPU_DOT_WIDE=1** (vector silu + wide GEMM reductions): prefill **227.1**,
+  Q4_K 1411 -> 1339 ms. Changes the CPU arm's arithmetic, so it remains opt-in.
+
+The ceiling is arithmetic: zeroing kv_append (0.15), attention (0.18) and silu
+(0.08) makes the run 1.98 s = 255 tok/s, still below 277.32. The q4_Kx8/Q6_K
+GEMMs are already at llama's rate; the 18-38% target is not reachable on this
+CPU. `KRK_CPU_DOT_WIDE=1` is the fastest measured arm at 227.1 (+2.4%).
