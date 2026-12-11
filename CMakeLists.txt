@@ -104,6 +104,7 @@ set(KRK_CORE_SOURCES
     src/arch.cpp
     src/verdict.cpp
     src/quant.cpp
+    src/q4kx8.cpp
     src/gguf.cpp
     src/tokenizer.cpp
     src/chat_template.cpp
@@ -266,7 +267,7 @@ else()
             # natively for all files but only enable AVX in the two files whose
             # kernels are written against it.
             target_compile_options(krk_core PRIVATE -mtune=native)
-            set_source_files_properties(src/quant.cpp src/backend_cpu.cpp
+            set_source_files_properties(src/quant.cpp src/q4kx8.cpp src/backend_cpu.cpp
                 PROPERTIES COMPILE_OPTIONS "-march=native")
         else()
             target_compile_options(krk_core PRIVATE -march=native)

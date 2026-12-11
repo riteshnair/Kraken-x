@@ -1,0 +1,6 @@
+repack: cold start
+prefill 505 tok in 3158.6 ms = 159.9 tok/s
+repack: steady
+prefill 505 tok in 2810.9 ms = 179.7 tok/s
+prefill 505 tok in 2826.2 ms = 178.7 tok/s
+decode 32 tok in 2030.2 ms over 31 timed steps = 15.3 tok/s

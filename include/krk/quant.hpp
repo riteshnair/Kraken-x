@@ -349,6 +349,15 @@ void dot_q6_K_q8_k_x32(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
                        i64 out_stride);
 f32 dot_q6_K_q8_k_1(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
                     i64 n);
+
+// The eight-output-column Q4_K layout: 8 rows' d/dmin/scales/qs grouped per
+// 256-value block (1152 B), and the four-row q8_K activation with byte
+// interleave and per-64 bsums (1056 B). The kernel is llama.cpp's AVX2
+// 4-value-lane path; see src/q4kx8.cpp.
+void repack_q4_K_x8(const u8 *src, int n_out, int n_in, u8 *dst);
+void quantize_q8_Kx4(const f32 *x, i64 n, u8 *out);
+void gemm_q4_Kx8_q8_Kx4(int n, f32 *s, size_t bs, const void *vx,
+                        const void *vy, int nr, int nc);
 // One row, same sidecar. Used for the prefill tail (rows % 8) so the whole
 // Q4_K path reads one activation format.
 f32 dot_q4_K_q8_k_1(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,

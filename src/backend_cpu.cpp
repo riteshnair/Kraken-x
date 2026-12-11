@@ -953,6 +953,128 @@ public:
     size_t read_gen_{0};
     mutable std::atomic<size_t> read_fail_{0};
 
+    // ---- Q4_K x8 repack (KRK_CPU_Q4K_REPACK) ------------------------------
+    // Built once per matrix pointer on first use, keyed by (w, shape). The
+    // repacked buffer is the same size as the stored blocks (1152 B per 8
+    // rows per 256 values), so the cost is one extra copy of the dense Q4_K
+    // weights, not a widening.
+    struct Q4KRepack {
+        i64 n_in = 0, n_out = 0;
+        std::vector<u8> buf;
+    };
+    mutable std::mutex rp_mu_;
+    std::unordered_map<const void *, Q4KRepack> rp_;
+
+    const u8 *repacked_q4k(const void *w, i64 n_in, i64 n_out) {
+        std::lock_guard<std::mutex> g(rp_mu_);
+        Q4KRepack &r = rp_[w];
+        if (r.n_in == n_in && r.n_out == n_out && !r.buf.empty())
+            return r.buf.data();
+        r.n_in = n_in;
+        r.n_out = n_out;
+        r.buf.resize(static_cast<size_t>((n_out + 7) / 8) * (n_in / 256) * 1152);
+        repack_q4_K_x8(static_cast<const u8 *>(w), static_cast<int>(n_out),
+                       static_cast<int>(n_in), r.buf.data());
+        return r.buf.data();
+    }
+
+    bool gemm_q4k_repack(void *out, const void *x, const void *w, i64 n_out,
+                         i64 n_in, i64 rows) {
+        static const bool on = [] {
+            const char *e = std::getenv("KRK_CPU_Q4K_REPACK");
+            return !(e && e[0] == '0');
+        }();
+        if (!on || npu_ || rows <= 0 || n_out < 8 || n_in <= 0 ||
+            (n_in % 256) != 0)
+            return false;
+        const u8 *rw = repacked_q4k(w, n_in, n_out);
+        const i64 nb = n_in / 256;
+        // Four-row activation groups. A row is bit-identical in the 16-row main
+        // path and the 4-row tail path (the oracle gate checks it), so a 1-row
+        // decode costs four padded rows, not sixteen.
+        const i64 g4 = (rows + 3) / 4;
+        std::vector<u8> a4(static_cast<size_t>(g4) * nb * 1168);
+        std::vector<f32> tmp(static_cast<size_t>(4 * n_in));
+        const f32 *xf = static_cast<const f32 *>(x);
+        for (i64 g = 0; g < g4; g++) {
+            for (int i = 0; i < 4; i++) {
+                const i64 r = g * 4 + i;
+                if (r < rows)
+                    std::memcpy(tmp.data() + i * n_in, xf + r * n_in,
+                                static_cast<size_t>(n_in) * sizeof(f32));
+                else
+                    std::memset(tmp.data() + i * n_in, 0,
+                                static_cast<size_t>(n_in) * sizeof(f32));
+            }
+            quantize_q8_Kx4(tmp.data(), n_in, a4.data() + g * nb * 1168);
+        }
+        f32 *of = static_cast<f32 *>(out);
+        const i64 nc = 64;
+        const i64 nt = (n_out + nc - 1) / nc;
+        const double flops = 2.0 * static_cast<double>(rows) *
+                             static_cast<double>(n_out) *
+                             static_cast<double>(n_in);
+        par_for(nt, 1, flops, [&](i64 tb, i64 te) {
+            std::vector<f32> scr(static_cast<size_t>(16 * nc));
+            std::vector<f32> scr8(static_cast<size_t>(16 * 8));
+            for (i64 t = tb; t < te; t++) {
+                const i64 o0 = t * nc;
+                const i64 o1 = std::min<i64>(n_out, o0 + nc);
+                const i64 wide = ((o1 - o0) / 8) * 8;
+                const i64 part = (o1 - o0) - wide;
+                const i64 r16 = rows - rows % 16;
+                const u8 *wp = rw + (o0 / 8) * nb * 1152;
+                const u8 *wp8 = rw + ((o0 + wide) / 8) * nb * 1152;
+                auto call = [&](i64 r, i64 nr, f32 *dst, i64 dst_bs, i64 cols,
+                                const u8 *wbase) {
+                    gemm_q4_Kx8_q8_Kx4(
+                        static_cast<int>(n_in), dst, static_cast<size_t>(dst_bs),
+                        wbase, a4.data() + (r / 4) * nb * 1168,
+                        static_cast<int>(nr), static_cast<int>(cols));
+                };
+                for (i64 r = 0; r < r16; r += 16) {
+                    if (wide) call(r, 16, of + r * n_out + o0, n_out, wide, wp);
+                    if (part) {
+                        call(r, 16, scr8.data(), 8, 8, wp8);
+                        for (int rr = 0; rr < 16; rr++)
+                            std::memcpy(of + (r + rr) * n_out + o0 + wide,
+                                        scr8.data() + rr * 8,
+                                        static_cast<size_t>(part) * sizeof(f32));
+                    }
+                }
+                for (i64 r = r16; r < rows; r += 4) {
+                    const i64 rem = std::min<i64>(4, rows - r);
+                    if (rem == 4) {
+                        if (wide) call(r, 4, of + r * n_out + o0, n_out, wide, wp);
+                        if (part) {
+                            call(r, 4, scr8.data(), 8, 8, wp8);
+                            for (int rr = 0; rr < 4; rr++)
+                                std::memcpy(of + (r + rr) * n_out + o0 + wide,
+                                            scr8.data() + rr * 8,
+                                            static_cast<size_t>(part) * sizeof(f32));
+                        }
+                    } else {
+                        if (wide) {
+                            call(r, 4, scr.data(), wide, wide, wp);
+                            for (i64 rr = 0; rr < rem; rr++)
+                                std::memcpy(of + (r + rr) * n_out + o0,
+                                            scr.data() + rr * wide,
+                                            static_cast<size_t>(wide) * sizeof(f32));
+                        }
+                        if (part) {
+                            call(r, 4, scr8.data(), 8, 8, wp8);
+                            for (i64 rr = 0; rr < rem; rr++)
+                                std::memcpy(of + (r + rr) * n_out + o0 + wide,
+                                            scr8.data() + rr * 8,
+                                            static_cast<size_t>(part) * sizeof(f32));
+                        }
+                    }
+                }
+            }
+        });
+        return true;
+    }
+
     void *alloc(size_t bytes) override { return host_alloc(bytes); }
     void release(void *p) override { npu_flush_(); host_free(p); }
 
@@ -1437,6 +1559,10 @@ public:
             if (!outm || !wm || n_cols <= 0) continue;
             f32 *of = static_cast<f32 *>(outm);
             const u8 *wb = static_cast<const u8 *>(wm);
+            if (twt == DType::Q4_K &&
+                gemm_q4k_repack(of, xf, wb, n_cols, n_in, rows))
+                continue;
+
             const size_t row_bytes = dtype_row_bytes(twt, n_in);
             const double flops = 2.0 * static_cast<double>(rows) *
                                  static_cast<double>(n_cols) * static_cast<double>(n_in);
@@ -1817,6 +1943,10 @@ public:
                                       wt == DType::Q8_0) &&
                                      n_in > 0 && (n_in % 256) == 0 &&
                                      vec_dot_int8()));
+        if (wt == DType::Q4_K && !pre_qx &&
+            gemm_q4k_repack(out, x, w, n_out, n_in, rows))
+            return;
+
         const size_t row_bytes = dtype_row_bytes(wt, n_in);
         const f32 *xf = static_cast<const f32 *>(x);
         f32 *of = static_cast<f32 *>(out);

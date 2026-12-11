@@ -134,7 +134,112 @@ static void fill_q6k(std::vector<uint8_t> &w, int nblocks) {
     }
 }
 
-// Q6_K q8_k oracle: the int16 scale fold against dequant_row dotted with the
+// Q4_K x8 / q8_Kx4 oracle: repack 8 weight rows, quantize 4 activation rows,
+// run the ported AVX2 kernel, compare every (row, column) against
+// dequant_row(Q4_K) dotted with the dequantized x4 activation under f64.
+static int bench_q4kx8() {
+    const int n_in = 1536;
+    const int nblocks = n_in / 256;
+    const int cols = 8;
+    const int rows = 4;
+
+    std::vector<uint8_t> w(static_cast<size_t>(cols) * nblocks * 144);
+    fill_q4k(w, cols * nblocks);
+    if (std::getenv("KRK_BENCH_Q4KX8_NOMIN")) {
+        for (int c = 0; c < cols; c++)
+            for (int b = 0; b < nblocks; b++) {
+                uint8_t *p = w.data() + (static_cast<size_t>(c) * nblocks + b) * 144;
+                p[2] = 0;
+                p[3] = 0;
+            }
+    }
+    if (std::getenv("KRK_BENCH_Q4KX8_SAME")) {
+        for (int c = 1; c < cols; c++)
+            std::memcpy(w.data() + static_cast<size_t>(c) * nblocks * 144,
+                        w.data(), static_cast<size_t>(nblocks) * 144);
+    }
+    std::vector<uint8_t> wr(static_cast<size_t>(nblocks) * 1152);
+    repack_q4_K_x8(w.data(), cols, n_in, wr.data());
+
+    std::mt19937 rng(77);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> xf(static_cast<size_t>(rows) * n_in);
+    for (auto &v : xf) v = dist(rng);
+    const f32 *xr[4] = {xf.data(), xf.data() + n_in, xf.data() + 2 * n_in,
+                        xf.data() + 3 * n_in};
+    // Four x4 blocks: the kernel reads 16 rows for nr=16; rows 4..15 are zero.
+    std::vector<uint8_t> a4(static_cast<size_t>(4 * nblocks) * 1168, 0);
+    quantize_q8_Kx4(xf.data(), n_in, a4.data());
+
+    std::vector<float> out(16 * cols, 0.0f);
+    gemm_q4_Kx8_q8_Kx4(n_in, out.data(), cols, wr.data(), a4.data(), 16, cols);
+
+    std::vector<float> wf(static_cast<size_t>(cols) * n_in);
+    for (int c = 0; c < cols; c++)
+        dequant_row(DType::Q4_K,
+                    w.data() + static_cast<size_t>(c) * nblocks * 144,
+                    wf.data() + static_cast<size_t>(c) * n_in, n_in);
+
+    double worst = 0.0;
+    int wi = -1, wj = -1;
+    double wref = 0, wgot = 0;
+    for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+            double ref = 0.0;
+            for (int blk = 0; blk < nblocks; blk++) {
+                const uint8_t *base = a4.data() + static_cast<size_t>(blk) * 1168;
+                const float d = reinterpret_cast<const float *>(base)[r];
+                const int8_t *aq = reinterpret_cast<const int8_t *>(base + 16);
+                for (int i = 0; i < 256; i++) {
+                    const int pos = blk * 256 + i;
+                    const int q = aq[32 * (i / 8) + r * 8 + (i % 8)];
+                    ref += static_cast<double>(wf[c * n_in + pos]) *
+                           static_cast<double>(d) * q;
+                }
+            }
+            const double got = out[r * cols + c];
+            const double rel =
+                std::fabs(got - ref) / std::max(1e-30, std::fabs(ref));
+            if (rel > worst) {
+                worst = rel;
+                wi = r;
+                wj = c;
+                wref = ref;
+                wgot = got;
+            }
+        }
+    }
+    std::printf("q4kx8 correctness: worst relative %.3g at r%d c%d ref=%.9g got=%.9g\n",
+                worst, wi, wj, wref, wgot);
+    // The 4-row tail loop and the 16-row main loop must agree per row, or a
+    // token's bits would depend on the chunk size it happened to land in.
+    {
+        std::vector<float> out4(4 * cols, -1.0f);
+        gemm_q4_Kx8_q8_Kx4(n_in, out4.data(), cols, wr.data(), a4.data(), 4, cols);
+        int diff = 0;
+        double md = 0.0;
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < cols; c++) {
+                const double d = std::fabs(static_cast<double>(out4[r * cols + c]) -
+                                           static_cast<double>(out[r * cols + c]));
+                if (d != 0.0) diff++;
+                if (d > md) md = d;
+            }
+        std::printf("q4kx8 4-row vs 16-row: %d/%d differ max|d|=%.3g\n", diff,
+                    4 * cols, md);
+        if (diff) {
+            std::printf("FAIL: the 4-row path is not bit-identical\n");
+            return 1;
+        }
+    }
+    if (worst > 2e-5) {
+        std::printf("FAIL: q4_Kx8 kernel does not reproduce the dequantized dot\n");
+        return 1;
+    }
+    return 0;
+}
+
+// Q6_K oracle: the int16 scale fold against dequant_row dotted with the
 // dequantized activation under f64.
 static int bench_q6k() {
     const int n_in = 1536;
@@ -188,6 +293,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (std::getenv("KRK_BENCH_GROUP")) return bench_group();
     if (std::getenv("KRK_BENCH_Q6K")) return bench_q6k();
+    if (std::getenv("KRK_BENCH_Q4KX8")) return bench_q4kx8();
     const int n_in = 1536;             // 1.5B hidden
     const int nblocks = n_in / 256;
     const int rows = 8;

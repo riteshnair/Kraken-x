@@ -1,0 +1,4 @@
+Q4_Kx8 repack A/B, 1.5B Q4_K_M, 505-token prompt, 3 runs each
+KRK_CPU_Q4K_REPACK=0 (q8_k tier): 157.8  155.7  155.7 tok/s
+KRK_CPU_Q4K_REPACK=1 (q4_Kx8):    177.8  178.0  178.1 tok/s
+decode 32: repack 15.3 tok/s vs q8_k 18.3 tok/s

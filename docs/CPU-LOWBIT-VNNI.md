@@ -302,3 +302,48 @@ f32 epilogue drops 8x; on the current 2.27 s Q4_K share that is ~1.25-1.35x,
 i.e. roughly 180-200 tok/s overall. It is the largest remaining lever but it
 does not, by itself, close the 1.81x to llama's 277.3 -- and it is a
 multi-stage kernel change that must land with all three gates above.
+
+---
+
+## 2026-12-11 (repack): the q4_Kx8 x q8_Kx4 kernel lands
+
+The design note above is now code: `src/q4kx8.cpp` ports llama.cpp's AVX2
+`ggml_gemm_q4_K_8x8_q8_K` body and the matching `ggml_quantize_mat_q8_K_4x8`
+activation quantizer, with the weight repack and a lazy per-matrix cache in
+`BackendCpu`. `KRK_CPU_Q4K_REPACK=0` selects the previous q8_k tier.
+
+Gates:
+
+- **Kernel vs `dequant_row`**: 8 weight rows x 4 activation rows over 6
+  blocks, every element against `dequant_row(Q4_K)` dotted with the
+  dequantized x4 activation under f64: **1.91e-5 worst relative**.
+- **4-row vs 16-row path**: **0/32 differ, max|d| = 0**. This is what makes a
+  decode-shaped call and a 16-row prefill call produce the same row bits, so
+  the chunk gate cannot see the padding. The backend uses 16-row main calls and
+  4-row tail calls; a 1-row decode pads to 4, not 16.
+- **Suite**: 8,323/8,323 with the tier on.
+
+Measured, 1.5B Q4_K_M, 505-token prompt, three runs each (bit-identical split
+of the work; only the kernel arithmetic differs):
+
+| arm | prefill |
+|---|---:|
+| q8_k tier (`KRK_CPU_Q4K_REPACK=0`) | 155.7 / 155.7 / 157.8 tok/s |
+| **q4_Kx8 repack (default)** | **177.8 / 178.0 / 178.1 tok/s** |
+
++14.3% on the median (155.7 -> 178.0), 2.84 s per 505 tokens. The first call in
+a process pays the repack: one cold run measured 159.9 tok/s, the built cache
+then holds.
+
+Cost: the repacked copy is the same size as the stored dense Q4_K blocks, so
+the working set grows by that amount (1055 -> 1653 MiB on the 1.5B). Decode
+pays for the 4-row padding: **15.3 tok/s against 18.3** for the q8_k tier, so
+a decode-heavy run can set `KRK_CPU_Q4K_REPACK=0`.
+
+Against llama.cpp CPU pp512 277.32: **178.0 tok/s is 1.56x behind**, down from
+1.81x at the last commit but still short of the 18-38% win. The next measured
+gap is inside the same kernel: the model aggregates ~560 GFLOP/s against
+llama's ~854, and the 16-row loop's weight unpack is the part left.
+
+Traces: `docs/traces/q4kx8-kernel-2026-12-11.log`, `q4kx8-ab-2026-12-11.log`,
+`camne-q4kx8-2026-12-11.log`, `tests-8323-q4kx8-2026-12-11.log`.
