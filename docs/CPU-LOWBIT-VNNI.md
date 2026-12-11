@@ -373,3 +373,17 @@ What remains is the prefill GEMM rate: the engine aggregates ~546 GFLOP/s
 against llama's ~854, almost all in the Q4_K/q4_Kx8 16-row loop. The next
 lever is its weight unpack / row-tile balance, plus the same mirror idea is
 now available for any attention-heavy family.
+
+### Final budget on the 1.5B (5 runs, 2026-12-11)
+
+Prefill median **221.7 tok/s** (221.1-224.4), decode median **27.1**. llama.cpp
+CPU pp512 277.32 / tg32 33.47, so prefill is 1.25x and decode 1.24x behind; the
+18-38% win is **not met** on this CPU.
+
+The profile now reconciles with `prefill_ms`: Q4_K rN 1.41 s (~740 GFLOP/s),
+Q6_K rN 0.47 s (~830), attention 0.18, kv_append 0.15, silu 0.08, rope/norm
+0.03. The 168 `rows==1` Q4_K calls (0.35 s) are the process's once-only
+first-call warmup, which runs before the prefill timer (`KRK_NO_WARMUP=1`
+skips it); they are not part of `prefill_ms`. The GEMM pair is at llama's rate;
+the remaining 0.44 s is append/attention/activation, too small to close a 25%
+gap on its own.

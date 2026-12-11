@@ -1,0 +1,8 @@
+Final state, 1.5B Q4_K_M, 505-token prompt, 1024 ctx, 5 runs
+prefill: 224.4 221.7 221.1 221.8 221.5 tok/s (median 221.7)
+decode:  27.1 27.1 27.2 26.8 27.0 tok/s (median 27.1)
+llama.cpp CPU: pp512 277.32, tg32 33.47
+profile: Q4_K rN 1.41 s (~740 GFLOP/s), Q6_K rN 0.47 s (~830), attention 0.18,
+kv_append 0.15, silu 0.08, rope/norm 0.03; the 168 rows==1 Q4_K calls (0.35 s)
+are the once-per-process first-call warmup, outside prefill_ms (KRK_NO_WARMUP=1
+skips it).
