@@ -243,6 +243,9 @@ void usage() {
         "                        gemma, phi3, deepseek, glm4) or a .jinja file, used\n"
         "                        instead of the model's own tokenizer.chat_template\n"
         "  --cpu                 use the CPU backend; optional SIMD and quantized\n"
+          "  --cpu-wide            the CPU throughput rung: vector silu plus the\n"
+          "                        8/16-lane GEMM reductions (not bit-exact; --cpu\n"
+          "                        is the reference)\n"
         "                        kernels may change reduction order from strict scalar\n"
         "  --intel               use the optimized x86 CPU backend (AVX2/FMA with\n"
         "                        runtime VNNI dispatch, tuned for Core Ultra); no\n"
@@ -731,6 +734,17 @@ bool parse(int argc, char **argv, Args *a) {
         else if (f == "--coder") a->workload = "coder";
         else if (f == "--workload-retain") a->workload_retain = static_cast<f32>(next_f("--workload-retain"));        else if (f == "--chat") a->chat = true;
         else if (f == "--cpu") a->cpu = true;
+          else if (f == "--cpu-wide") {
+              // The throughput rung: vector silu + the 8/16-lane GEMM
+              // reductions. It reassociates sums, so it is not the bit-exact
+              // CPU oracle; the plain --cpu arm stays the reference.
+              a->cpu = true;
+#ifdef _WIN32
+              _putenv_s("KRK_CPU_DOT_WIDE", "1");
+#else
+              setenv("KRK_CPU_DOT_WIDE", "1", 1);
+#endif
+          }
         else if (f == "--intel") a->intel = true;
         else if (f == "--npu") a->npu = true;
         else if (f == "--npu-cpu") a->npu_cpu = true;

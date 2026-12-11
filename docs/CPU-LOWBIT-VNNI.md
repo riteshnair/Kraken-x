@@ -403,3 +403,26 @@ The ceiling is arithmetic: zeroing kv_append (0.15), attention (0.18) and silu
 (0.08) makes the run 1.98 s = 255 tok/s, still below 277.32. The q4_Kx8/Q6_K
 GEMMs are already at llama's rate; the 18-38% target is not reachable on this
 CPU. `KRK_CPU_DOT_WIDE=1` is the fastest measured arm at 227.1 (+2.4%).
+
+### `--cpu-wide`: the throughput rung, and the in-model Q4_K overhead
+
+The wide tier is now a first-class CLI rung instead of a process-wide env:
+`--cpu-wide` sets `KRK_CPU_DOT_WIDE=1` inside the CLI only, so the suite's
+plain `--cpu` reference stays the bit-exact arm. Setting the env globally makes
+`test_qwen4exp_whole_graph` fail one check (8322/8323) because the CLI and the
+in-process graph then take different arms; the flag avoids that and the suite
+is 8,323/8,323.
+
+| arm, 1.5B/505, 5 runs | prefill | decode |
+|---|---:|---:|
+| `--cpu` (exact) | 222.2 | 26.7 |
+| **`--cpu-wide`** | **226.2** (225.6-226.6) | **27.7** |
+| llama.cpp CPU | 277.32 | 33.47 |
+
+The q4_Kx8 kernel in isolation is **891.6 GFLOP/s** (gate 2 x 8960x1536) and
+**904.3** for a single `gemm()`; the model's Q4_K sat at ~740 because each call
+copied 505 rows through a staging buffer before quantizing the x4 activation.
+The full 4-row groups are contiguous, so they are now quantized in place and
+only the `rows % 4` tail uses the padded scratch (hash unchanged). The remaining
+in-model gap to the isolated kernel is ~10%, and the run is still 1.23x behind
+llama; the target is not met.

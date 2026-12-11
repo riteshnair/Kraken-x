@@ -1,0 +1,13 @@
+CPU rungs, 1.5B Q4_K_M, 505-token prompt, 1024 ctx, 5 runs each
+--cpu      (exact):  prefill median 222.2, decode 26.7
+--cpu-wide (rung):   prefill 225.6 226.1 226.6 226.5 226.2 (median 226.2)
+                     decode  27.3 27.8 27.5 27.7 28.0 (median 27.7)
+llama.cpp CPU: pp512 277.32, tg32 33.47
+suite with the exact arm: 8323/8323
+global KRK_CPU_DOT_WIDE=1 (env for every child) instead of the flag: 8322/8323,
+  test_qwen4exp_whole_graph -- the CLI and the in-process graph take different
+  arms; the explicit --cpu-wide flag keeps the plain --cpu reference intact.
+repack kernel isolated: gate 891.6 GFLOP/s, single gemm() 904.3; the in-model
+  Q4_K is ~740 before and ~760 after removing the 3 MB/row-copy staging (the
+  full-groups path quantizes the contiguous activation in place; hash
+  unchanged 1aeb9c7445acbd35).

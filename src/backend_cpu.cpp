@@ -994,20 +994,38 @@ public:
         // decode costs four padded rows, not sixteen.
         const i64 g4 = (rows + 3) / 4;
         std::vector<u8> a4(static_cast<size_t>(g4) * nb * 1168);
-        std::vector<f32> tmp(static_cast<size_t>(4 * n_in));
         const f32 *xf = static_cast<const f32 *>(x);
-        for (i64 g = 0; g < g4; g++) {
-            for (int i = 0; i < 4; i++) {
-                const i64 r = g * 4 + i;
-                if (r < rows)
-                    std::memcpy(tmp.data() + i * n_in, xf + r * n_in,
-                                static_cast<size_t>(n_in) * sizeof(f32));
-                else
-                    std::memset(tmp.data() + i * n_in, 0,
-                                static_cast<size_t>(n_in) * sizeof(f32));
-            }
-            quantize_q8_Kx4(tmp.data(), n_in, a4.data() + g * nb * 1168);
-        }
+        // Four consecutive rows are already contiguous in the activation, and
+        // the x4 quantizer takes exactly that shape, so the full groups are
+        // quantized in place. Copying them through a staging row first cost a
+        // 3 MB memcpy per call. Only the last group (rows % 4) needs the
+        // zero-padded scratch.
+        par_for(g4, 1, 8.0 * static_cast<f64>(g4) * static_cast<f64>(n_in),
+                [&](i64 gb, i64 ge) {
+                    std::vector<f32> tmp;
+                    for (i64 g = gb; g < ge; g++) {
+                        const i64 r = g * 4;
+                        if (r + 4 <= rows) {
+                            quantize_q8_Kx4(xf + r * n_in, n_in,
+                                            a4.data() + g * nb * 1168);
+                            continue;
+                        }
+                        tmp.resize(static_cast<size_t>(4 * n_in));
+                        for (int i = 0; i < 4; i++) {
+                            if (r + i < rows)
+                                std::memcpy(tmp.data() + i * n_in,
+                                            xf + (r + i) * n_in,
+                                            static_cast<size_t>(n_in) *
+                                                sizeof(f32));
+                            else
+                                std::memset(tmp.data() + i * n_in, 0,
+                                            static_cast<size_t>(n_in) *
+                                                sizeof(f32));
+                        }
+                        quantize_q8_Kx4(tmp.data(), n_in,
+                                        a4.data() + g * nb * 1168);
+                    }
+                });
         f32 *of = static_cast<f32 *>(out);
         const i64 nc = 64;
         const i64 nt = (n_out + nc - 1) / nc;
