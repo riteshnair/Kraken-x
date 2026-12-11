@@ -148,8 +148,10 @@ inline i64 par_small_width() {
 // KRK_CPU_Q4K_BATCH=1. KRK_CPU_Q4K_TILE is the A/B knob.
 inline i64 cpu_q4k_tile() {
     static const i64 v = [] {
+        const char *x = std::getenv("KRK_CPU_DOT_EXACT");
+        const bool exact = x && x[0] != '\0' && x[0] != '0';
         const char *b = std::getenv("KRK_CPU_Q4K_BATCH");
-        const bool batched = b && b[0] != '\0' && b[0] != '0';
+        const bool batched = !exact && !(b && b[0] == '0');
         const char *e = std::getenv("KRK_CPU_Q4K_TILE");
         const long n = e ? std::atol(e) : (batched ? 32 : 8);
         if (n == 8 || n == 32 || n == 64)

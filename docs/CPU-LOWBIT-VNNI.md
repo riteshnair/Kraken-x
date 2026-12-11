@@ -97,32 +97,34 @@ built CPU-only with MSVC:
 | arm | pp81 | pp501 | tg32 |
 |---|---:|---:|---:|
 | llama.cpp CPU | 259.2 | 281.5 | 33.5 |
-| Kraken exact (default) | 60.0 | 52.5 | 23.5 (24.5 at 6 threads) |
-| Kraken `KRK_CPU_Q4K_BATCH=1` | 107-115 | 90.8 | 24.2 |
+| Kraken exact (`KRK_CPU_DOT_EXACT=1`) | 57.5-62.5 | 54.2 | 25.9-26.6 |
+| Kraken default (batched) | 81.6-87.1 | 72.5 | 23.0-25.4 |
 
 The gap is the prefill GEMM: `KRK_KPROF=1` at pp501 puts 2.5 s of 5.5 s in
-`gemm_q4k_i8_rN` (209 GMAC/s) and 1.0 s in `gemm_q6k_rN` (98 GMAC/s); attention
-is 1.66 s. llama.cpp's repacked CPU kernels do ~3-4x the Q4_K MAC rate.
+`gemm_q4k_i8_rN` and 1.0 s in `gemm_q6k_rN`; attention is 1.66 s. llama.cpp's
+repacked CPU kernels do ~3-4x the Q4_K MAC rate.
 
 What landed:
 
-- `dot_q4_K_q8_sx_x8` now dispatches to the existing AVX2 batched kernel when
-  `KRK_CPU_Q4K_BATCH=1`; default is the per-row chain, so the CPU arm remains
-  the oracle. The batched kernel regroups the min term and is not bit-identical
-  to the per-row chain at the engine level; the 1.5B greedy text changes with
-  the tier.
+- The x8/x32/x64 kernels now reproduce the exact **pairwise 64-value
+  grouping** of `dot_q4_K_q8_sx_avx2_d` (sub-blocks 2j and 2j+1 in one f32
+  fmadd pair, the min term scalar in sub-block order, the horizontal sum last)
+  instead of folding the min term into the vector accumulator. The probe is
+  **0/8 and 0/32 differing**, and the 32-token greedy text is **identical** to
+  the exact arm.
 - `dot_q4_K_q8_sx_x32` / `_x64` decode one 144-byte block for 32/64 rows
   (1 KiB / 2 KiB L1 accumulator scratch). `KRK_CPU_Q4K_TILE=8|32|64` selects
-  the tile; 32 is the default when the tier is on.
+  the tile; 32 is the default.
+- The tier is **default ON** because it is text-identical and faster:
+  pp81 57.5-62.5 -> 81.6-87.1, pp501 54.2 -> 72.5. `KRK_CPU_DOT_EXACT=1`
+  (or `KRK_CPU_Q4K_BATCH=0`) restores the per-row chain for the oracle.
 - `tools/probe_q4k_x8.cpp` (`kraken-probe-q4kx8`) compares x8/x32 against
   `dot_q4_K_q8_sx` on real `quantize_q8_row_sx` sidecars at n=1536 and n=8960,
-  with a strided output. It is **0/8 and 0/32 differing** (bit-identical).
+  with a strided output; it is the regression gate for the tier.
 - A vectorized softmax exponent was tried and removed: it moved no time
   (attention stayed 1.66 s) and changed the bits, so the libm `exp` stays.
 
-Still open: the engine-level batched text difference (the probe is exact, so
-the remaining difference is the surrounding group/quantize path, not the dot);
-Q6_K has no x32/x64 tile; attention is still 13 GMAC/s against a ~0.83 s dot
-roofline. The next step is a repacked Q4_K/Q6_K layout that decodes once per
-**batch**, not once per 32 rows, which is what llama.cpp's `GGML_USE_CPU_REPACK`
-does.
+Still open: Q6_K has no x32/x64 tile; attention is still 13 GMAC/s against a
+~0.83 s dot roofline; and pp501 72.5 is 3.9x behind llama.cpp's 281.5. The next
+step is a repacked Q4_K/Q6_K layout that decodes once per **batch**, not once
+per 32 rows, which is what llama.cpp's `GGML_USE_CPU_REPACK` does.

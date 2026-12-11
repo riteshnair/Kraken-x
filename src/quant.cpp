@@ -3312,25 +3312,27 @@ template <int ROWS>
 void dot_q4_K_q8_sx_xR_avx2_d(
     const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx, i64 n,
     i64 rstride, i64 dstride, i64 sstride, f32 *out, i64 out_stride) {
-    static_assert(ROWS == 32 || ROWS == 64, "xR tile");
+    static_assert(ROWS == 8 || ROWS == 32 || ROWS == 64, "xR tile");
     const __m256i kLo = _mm256_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
     __m256 acc[ROWS];
-    for (int r = 0; r < ROWS; r++) acc[r] = _mm256_setzero_ps();
+    f32 macc[ROWS];
+    for (int r = 0; r < ROWS; r++) {
+        acc[r] = _mm256_setzero_ps();
+        macc[r] = 0.0f;
+    }
     for (i64 nb = 0; nb < n / 256; nb++, w += 144) {
         const f32 d = fp16_to_fp32(static_cast<u16>(w[0] | (w[1] << 8)));
         const f32 dmin = fp16_to_fp32(static_cast<u16>(w[2] | (w[3] << 8)));
         const u8 *sc = w + 4;
         const u8 *qs = w + 16;
-        f32 sf[8], mf[8];
+        f32 scf[8], mraw[8];
         for (int s = 0; s < 8; s++) {
             u8 a = 0, b = 0;
             get_scale_min_k4(s, sc, &a, &b);
-            sf[s] = static_cast<f32>(a) * d;
-            mf[s] = static_cast<f32>(b) * dmin;
+            scf[s] = static_cast<f32>(a);
+            mraw[s] = static_cast<f32>(b);
         }
-        const __m256 sfv = _mm256_loadu_ps(sf);
-        const __m256 mfv = _mm256_loadu_ps(mf);
         __m256i qv[8];
         for (int g = 0; g < 4; g++) {
             const __m256i qb = _mm256_loadu_si256(
@@ -3342,22 +3344,41 @@ void dot_q4_K_q8_sx_xR_avx2_d(
             const i8 *xr = xq + static_cast<i64>(r) * rstride + nb * 256;
             const __m256 dxv =
                 _mm256_loadu_ps(dx + static_cast<i64>(r) * dstride + nb * 8);
-            f32 af[8];
-            _mm256_storeu_ps(af, _mm256_mul_ps(sfv, dxv));
+            f32 dxa[8];
+            _mm256_storeu_ps(dxa, dxv);
             __m256 a = acc[r];
-            const __m256i s8 = _mm256_loadu_si256(reinterpret_cast<
-                const __m256i *>(sx + static_cast<i64>(r) * sstride + nb * 8));
-            a = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(s8),
-                                 _mm256_mul_ps(mfv, dxv), a);
-            for (int s = 0; s < 8; s++) {
-                const __m256i xv = _mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(xr + 32 * s));
-                const __m256i iv = _mm256_madd_epi16(
-                    _mm256_maddubs_epi16(qv[s], xv), ones16);
-                a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iv),
-                                    _mm256_broadcast_ss(af + s), a);
+            f32 mr = macc[r];
+            // The same pairwise 64-value grouping as dot_q4_K_q8_sx_avx2_d:
+            // sub-block 2j and 2j+1 in one fmadd pair, then the min term
+            // scalar in sub-block order. That is what makes this bit-identical
+            // to the per-row chain, not merely close.
+            for (int j = 0; j < 4; j++) {
+                const __m256i x0 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(xr + 64 * j));
+                const __m256i x1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(xr + 64 * j + 32));
+                const __m256i i0 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(qv[2 * j], x0), ones16);
+                const __m256i i1 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(qv[2 * j + 1], x1), ones16);
+                const f32 s0 = dxa[2 * j] * d * scf[2 * j];
+                const f32 s1 = dxa[2 * j + 1] * d * scf[2 * j + 1];
+                const __m256 t = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(i0), _mm256_set1_ps(s0),
+                    _mm256_mul_ps(_mm256_cvtepi32_ps(i1),
+                                  _mm256_set1_ps(s1)));
+                a = _mm256_add_ps(a, t);
+                const i32 sx0 =
+                    sx[static_cast<i64>(r) * sstride + nb * 8 + 2 * j];
+                const i32 sx1 =
+                    sx[static_cast<i64>(r) * sstride + nb * 8 + 2 * j + 1];
+                mr += dxa[2 * j] * dmin * mraw[2 * j] *
+                      static_cast<f32>(sx0);
+                mr += dxa[2 * j + 1] * dmin * mraw[2 * j + 1] *
+                      static_cast<f32>(sx1);
             }
             acc[r] = a;
+            macc[r] = mr;
         }
     }
     for (int r = 0; r < ROWS; r++) {
@@ -3366,7 +3387,8 @@ void dot_q4_K_q8_sx_xR_avx2_d(
         lo = _mm_add_ps(lo, hi);
         lo = _mm_hadd_ps(lo, lo);
         lo = _mm_hadd_ps(lo, lo);
-        out[static_cast<i64>(r) * out_stride] = _mm_cvtss_f32(lo);
+        out[static_cast<i64>(r) * out_stride] =
+            _mm_cvtss_f32(lo) - macc[r];
     }
 }
 
@@ -5410,14 +5432,17 @@ void dot_q8_0_q8_x8(const u8 *w, const i8 *xq, const f32 *dx, i64 n,
 // instead of being rebuilt per row. The synthetic probe
 // (tools/probe_q4k_x8.cpp) is bit-identical to the per-row chain, but the
 // engine-level call still reassociates the min term through the surrounding
-// GEMM, so on the 1.5B test model the greedy text changes. Measured pp501:
-// exact 52.5-55.7 tok/s, `KRK_CPU_Q4K_BATCH=1` 90.8 (12 threads); pp81 60 ->
-// 115. Default OFF: the CPU arm stays the bit-exact oracle. Enable with
-// `KRK_CPU_Q4K_BATCH=1`; `KRK_CPU_Q4K_TILE=8|32|64` selects the tile.
+// after the pairwise 64-value grouping was restored, the greedy text is
+// identical to the exact arm. Measured pp501: exact 54.2, batched 72.5;
+// pp81 57.5 -> 87.1; decode unchanged. Default ON; `KRK_CPU_DOT_EXACT=1` (or
+// `KRK_CPU_Q4K_BATCH=0`) restores the per-row chain for the oracle.
+// `KRK_CPU_Q4K_TILE=8|32|64` selects the tile.
 inline bool cpu_dot_batched() {
     static const bool on = [] {
-        const char *e = std::getenv("KRK_CPU_Q4K_BATCH");
-        return e && e[0] != '\0' && e[0] != '0';
+        const char *x = std::getenv("KRK_CPU_DOT_EXACT");
+        if (x && x[0] != '\0' && x[0] != '0') return false;
+        const char *b = std::getenv("KRK_CPU_Q4K_BATCH");
+        return !(b && b[0] == '0');
     }();
     return on;
 }
@@ -5427,8 +5452,8 @@ void dot_q4_K_q8_sx_x8(const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx,
                        i64 out_stride) {
 #if defined(KRK_DOT_AVX2)
     if (cpu_dot_batched() && cpu_has_avx2()) {
-        dot_q4_K_q8_sx_x8_avx2_d(w, xq, dx, sx, n, rstride, dstride, sstride,
-                                 out, out_stride);
+        dot_q4_K_q8_sx_xR_avx2_d<8>(w, xq, dx, sx, n, rstride, dstride, sstride,
+                                    out, out_stride);
         return;
     }
 #endif
