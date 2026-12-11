@@ -305,6 +305,39 @@ static int bench_q6k() {
         std::printf("FAIL: Q6_K kernel does not reproduce the dequantized dot\n");
         return 1;
     }
+    // The xR tile above is what prefill uses. The single-row kernel is a
+    // DIFFERENT body, and it is what the tied output head and every decode
+    // step use -- it was never in this oracle. qwen2-1.5B generates " the"
+    // where llama generates " Paris" with a stable prefill hash, which is
+    // exactly this shape: correct hidden state, wrong head row.
+    {
+        double w1 = 0.0;
+        for (int r = 0; r < rows; r++) {
+            const f32 g1 = dot_q6_K_q8_k_1(
+                w.data(), xq.data() + static_cast<size_t>(r) * n_in,
+                dx.data() + static_cast<size_t>(r) * nblocks,
+                bs.data() + static_cast<size_t>(r) * nblocks * 16, n_in);
+            double ref = 0.0;
+            for (int i = 0; i < n_in; i++) {
+                const int blk = i / 256;
+                ref += static_cast<double>(wf[i]) *
+                       (static_cast<double>(
+                            dx[static_cast<size_t>(r) * nblocks + blk]) *
+                        static_cast<double>(
+                            xq[static_cast<size_t>(r) * n_in + i]));
+            }
+            const double rel =
+                std::fabs(g1 - ref) / std::max(1e-30, std::fabs(ref));
+            w1 = std::max(w1, rel);
+            std::printf("  q6_1 r%d ref=%.9g got=%.9g rel=%.3g\n", r, ref, g1,
+                        rel);
+        }
+        std::printf("q6k_1 correctness: worst relative %.3g\n", w1);
+        if (w1 > 2e-5) {
+            std::printf("FAIL: dot_q6_K_q8_k_1 does not match the reference\n");
+            return 1;
+        }
+    }
     return 0;
 }
 
