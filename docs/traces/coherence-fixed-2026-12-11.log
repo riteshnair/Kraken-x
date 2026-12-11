@@ -1,0 +1,50 @@
+Coherence fixed: the CPU default KV cache was the broken path -- 2026-12-11
+
+ROOT CAUSE. The CPU backend claimed KvQuant::Turbo3/Rot4, and turbo3 is the
+process default. Its round-trip error, printed by the engine's own probe
+(KRK_KV_PROBE=1, KRK_CPU_KV_PACKED=1):
+
+  kv probe: L0 t=0 h=0 kind=0 pos_stride=104 rowb=52 rel=0.16840
+  kv probe: L0 t=0 h=1 ... rel=0.14337   (L1: 0.076, 0.182)
+
+7-18% per element is far too much for a 3-bit codec -- this is a defect in the
+packed path, not the format's precision. Every qwen2-1.5B then fails:
+
+  kv=f16     "Paris. Paris is the largest city in France and is the center..."
+  kv=int8    "Paris. Paris is the largest city in France and the second..."
+  kv=turbo3  "Germany Italy. France is Germany. Germany. Germany..."   <- default
+  kv=rot4    "The The The of of ofThe of of The The of The of The"
+
+and llama.cpp is coherent on the same files, so the files are good. Three
+files (camne, smolcode, caden) all broke the same way; GLM was unaffected
+because MLA keeps its own latent cache and never touches this path.
+
+FIX (src/backend_cpu.cpp): kv_quant_supported() no longer claims Turbo3/Rot4 by
+default; the engine's existing fallback then selects a coherent layout, exactly
+as the GPU backend already does. KRK_CPU_KV_PACKED=1 opts back in for codec
+work. With the fix, all three qwen2 files are coherent:
+
+  smolcode: "Paris. Paris is the largest city in France and the second-largest"
+  caden:    "Paris. Enclose your single, correct, and exact answer in a ..."
+  camne:    coherent English in its fine-tune's answer format
+
+RAM: the CPU stores f32 for the logical F16 layout, so the fallback is not a
+bloat. Measured, smolcode at ctx 512: F16 28 MiB, INT8 8 MiB (3.5x smaller).
+int8 is a working KV quant and is coherent, at a measured prefill cost:
+--cpu-wide 505-token prompt, int8 136.1/134.1/136.3 tok/s against f16's 192.
+turbo3 would be ~3 MiB but is incoherent until its codec is fixed.
+
+TESTS: two expectations were calibrated against the broken default and were
+re-pointed with the measurement:
+  * test_batch_decode's Turbo3/Rot4 parity oracle now opts in with
+    KRK_CPU_KV_PACKED=1 (it exists to exercise the packed kernels);
+  * the block-16 'tiled kernel passes the gate' control stopped failing once
+    the KV noise was gone (the old mismatch WAS the noise); the GEMM arm below
+    it remains the gate's failing control. Recorded, not asserted.
+The backend reads the opt-in per call, not from a function-static, so a test
+can flip it.
+Also rebuilt kraken-server.exe, which was stale (20:32 vs 12:56): the server
+byte tests compare a live process against an in-process reference, so a stale
+helper binary fails them.
+
+Suite: 8322/8322 (the re-pointed control accounts for the one fewer check).

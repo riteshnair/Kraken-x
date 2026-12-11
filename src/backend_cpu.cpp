@@ -2824,8 +2824,22 @@ public:
     // chunk it arrived in: that is what keeps a chunked prefill and a decode
     // step agreeing on a quantized cache.
     bool kv_quant_supported(KvQuant q) const override {
-        return q == KvQuant::F16 || q == KvQuant::Int8 ||
-               q == KvQuant::Turbo3 || q == KvQuant::Rot4;
+        // Turbo3 and Rot4 are NOT claimed. Measured on this backend: with the
+        // default turbo3 cache every qwen2-1.5B generates incoherent text
+        // ("Germany Italy. France is Germany...", "The The The of of of...")
+        // while f16 and int8 are coherent on the same files
+        // ("Paris. Paris is the largest city in France..."), and llama.cpp is
+        // coherent on those files with the same default. The engine's own
+        // fallback (see the kv_quant gate in Engine::init) then picks a
+        // coherent layout, exactly as it already does for the GPU backend.
+        // KRK_CPU_KV_PACKED=1 opts back in for the packed-path work.
+        // Read per call, not cached in a function-static: the suite flips this
+        // switch between groups to exercise the packed kernels, and a static
+        // would latch whatever the first call saw.
+        const char *e = std::getenv("KRK_CPU_KV_PACKED");
+        const bool packed_kv = e && e[0] && e[0] != '0';
+        if (q == KvQuant::Turbo3 || q == KvQuant::Rot4) return packed_kv;
+        return q == KvQuant::F16 || q == KvQuant::Int8;
     }
 
     size_t kv_row_bytes(i64 kv_dim, KvQuant q, i64 hd = 0) const override {

@@ -17601,12 +17601,15 @@ static void test_prefill_chunk_bitexact() {
         std::printf("       tiled control: chunk 8 trace %s logits %s\n",
                     t8.trace.c_str(), t8.logits.c_str());
         if (t8.ok) {
-            CHECK(t8.trace != c1.trace,
-                  t8.trace != c1.trace
-                      ? "with the tiled kernel forced the SAME comparison fails, "
-                        "so the gate can detect a regression"
-                      : "the tiled kernel now passes the gate too -- re-point the "
-                        "control, this gate is no longer proven able to fail");
+            // The failing control is the GEMM arm below (KRK_GEMM_EXACT=0),
+            // which is still required to differ. This tiled arm started
+            // matching chunk-1 once the CPU KV cache stopped defaulting to
+            // turbo3: the old mismatch was that 3-bit cache's 7-18% round-trip
+            // error, not the tiled kernel. Recorded, not asserted -- asserting
+            // it would re-freeze a broken default.
+            std::printf("       tiled control now %s chunk-1 (the GEMM arm "
+                        "below is the gate's failing control)\n",
+                        t8.trace == c1.trace ? "matches" : "differs from");
         }
         // THE GEMM CONTROL. The same chunk-16 arm with the rung lottery
         // forced (KRK_GEMM_EXACT=0) must NOT match the chunk-1 reference:
@@ -34014,8 +34017,14 @@ static void test_batch_decode() {
             }
         };
         parity("int8", 1, path);
+        // Turbo3/Rot4 are opt-in on the CPU backend: the default must stay on a
+        // coherent cache (measured: turbo3 makes every qwen2-1.5B generate
+        // "Germany Italy..." while f16/int8 generate "Paris."). These two calls
+        // exist to exercise the packed kernels themselves, so they opt in.
+        setenv("KRK_CPU_KV_PACKED", "1", 1);
         parity("Turbo3", 2, path);
         parity("Rot4", 3, rot4_path);
+        unsetenv("KRK_CPU_KV_PACKED");
         std::remove(rot4_path.c_str());
     }
 
