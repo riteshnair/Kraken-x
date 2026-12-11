@@ -1,0 +1,47 @@
+Copy/GEMM overlap: existing machinery tested, it double-copies -- 2026-12-11
+
+Attempt: drive the shipped overlap machinery instead of writing a new pipeline.
+The cache already has a copy worker (`prefetch_layer`/`take_prefetched`) and an
+in-place arm (`acquire_inplace`) that hands a kernel the pinned host buffer
+without copying it into the pool. Both are gated for the CPU by configuration:
+
+  --expert-warm-mb 16384   (the CPU branch zeroes WARM by default)
+  --expert-pin-mb 16384
+  KRK_MOE_NEXT_PREFETCH=1
+
+Measured, GLM-4.7-Flash CPU, 242-token prompt, --max-tokens 8:
+
+  arm                              prefill   decode
+  default (pool, no WARM)           34.9      8.8
+  WARM 16 GiB + pin + next-prefetch 25.4      7.6
+
+WORSE by 2.6 s. The log shows why:
+  expert cache: cpu host-resident pool for 15993 MiB routed set
+  experts: 15993 MiB VRAM budget, 1882/2740 slots resident | WARM 16384 MiB
+           (10511 pinned ...)
+
+Both tiers filled: `warm_admit` copies the expert into WARM on the cold path,
+and the same path then allocates a pool cell and copies it there too. The
+in-place arm cannot prevent it because `acquire_inplace` requires a slot that
+ALREADY has an `h` copy, and on the first touch of an expert no slot exists --
+so the first touch always takes the copying path.
+
+This is the exact reason a same-layer prefetch is needed rather than the
+next-layer one: the bytes must be in WARM BEFORE the first acquire of that
+expert. The engine already calls `take_prefetched` immediately before each
+acquire (engine.cpp ~13181, under `inplace_ok`), so the missing piece is one
+call to `prefetch_layer(L.experts, layer, ids, n)` for the CURRENT layer,
+issued right after routing and before the expert loop. The worker then fills
+WARM for experts 1..n while expert 0's GEMM runs, and every later acquire is
+served in place with no pool copy.
+
+Not landed: the id list to pass is the layer's routed set (the same `batch_ids_`
+that moe_decode_batch builds), and getting its construction right in the
+prefill path needs its own build+suite+measure cycle. The flag experiment above
+is recorded so the next attempt does not repeat it: enabling the WARM tier
+without the same-layer prefetch is a 30% regression, not an optimisation.
+
+Expected prize, unchanged and measured: the copy is 1.5 s of a 6.87 s prefill
+(docs/traces/expert-copy-measured-2026-12-11.log), so a correct overlap is
+worth up to ~1.5 s, i.e. 34.9 -> up to ~44 tok/s. Suite unchanged (flags only):
+8323/8323 at 555c4ac.

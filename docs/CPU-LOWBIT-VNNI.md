@@ -701,3 +701,22 @@ most ~1.5 s** (6.87 -> ~5.4 s, 44 tok/s), not 3.4 s, and it does not close the
 gap to llama's 55.06 by itself. MLA (1.3 s at 10.6% of peak) is the next, and
 rN is bounded by the AVX2 issue ceiling already measured. Trace:
 docs/traces/expert-copy-measured-2026-12-11.log.
+
+### Overlap via the shipped machinery: it double-copies, and that is measured
+
+Driving the existing copy worker and in-place arm by flags (`--expert-warm-mb
+16384 --expert-pin-mb 16384` with `KRK_MOE_NEXT_PREFETCH=1`) measured
+**25.4 prefill / 7.6 decode against 34.9 / 8.8** -- worse by 2.6 s. The log
+shows both tiers filling ("WARM 16384 MiB (10511 pinned)" and "1882/2740 slots
+resident"): the cold path copies into WARM and then into a pool cell.
+`acquire_inplace` cannot stop it because it needs a slot that already has an
+h copy, and the first touch of an expert has none.
+
+So the missing piece is a **same-layer** prefetch: one
+`prefetch_layer(L.experts, layer, ids, n)` issued right after routing, before
+the expert loop, so the worker fills WARM under expert 0's GEMM and every later
+acquire is served in place. The engine already calls `take_prefetched` before
+each acquire; it just never has anything to take. Not landed this turn -- the
+routed-id list construction in the prefill path needs its own build+suite+measure
+cycle. The flag experiment is recorded so it is not repeated. Trace:
+docs/traces/overlap-flag-test-2026-12-11.log.
