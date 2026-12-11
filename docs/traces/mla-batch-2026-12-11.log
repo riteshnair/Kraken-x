@@ -1,0 +1,75 @@
+MLA lite-layout batch body -- measured 2026-12-11
+
+File      E:\GLM-4.7-Flash-Q4_K_M.gguf
+Schema    general.architecture = deepseek2 (MLA lite layout), 47 layers,
+          embd 2048, 20/1 heads, hd 576 (kv_lora 512 + rope 64),
+          ff 10240, 64 experts top-4, Q4_K_M
+Binary    build-hip/kraken.exe, --cpu, --ctx 512 --chunk 256 --greedy
+Prompt    242 tokens (24 x "The quick brown fox jumps over the lazy dog. ")
+Suite     build-hip/kraken-tests.exe: 8323/8323 checks passed
+
+WHY THIS EXISTED
+  CpuBackend::mla_attention ran one scalar unit per (row, head) and, inside
+  that unit, recomputed the whole 512x128 f16 absorb of q_nope for every
+  row, and re-rotated every cached key for every head and row. The path
+  registered no KRK_KPROF component, so the cost was invisible: the profile
+  accounted 8.7 s of a 30.2 s prefill and 21.5 s belonged to no row.
+
+  Scaling measurement that located it (same prompt contents, 1-token runs):
+    6 tok   3.04 s prefill
+    62 tok  10.93 s
+    242 tok 29.96 s
+  slope 114 ms/token, intercept 2.36 s -> 27.6 s of the 242-token run was
+  per-token work, not expert loading. The tracked GEMM rows were 21.9 ms of
+  that 114; the other 92 ms was MLA.
+
+WHAT CHANGED (src/backend_cpu.cpp)
+  mla_attention_batch(), used when row_pos/row_kv_base are null (one region,
+  positions pos0+r):
+    * absorb: per-head GEMM over a block of 8 rows, so each f16 table is
+      walked once per block from L2 instead of once per (row, head);
+    * the weighted sum and the output projection likewise batch-wide;
+    * keys rotated once per POSITION, shared by all heads (the scalar body
+      rotated inside the head loop);
+    * score/sum on the existing attn_dot_avx2 and a new F16C mla_dot_f16,
+      with F16C mla_axpy_f16 for the absorb.
+  The weighted sum keeps t-outer accumulation, so it is bit-identical to the
+  scalar body; the absorb keeps dd-inner order. The oracle test
+  ("the backend's MLA attention matches the absorbed oracle", 2e-5 relative)
+  passes, and the generated text is unchanged.
+  The multi-region case keeps the untouched scalar body.
+  mla_attn now registers a KRK_KPROF row: the missing row was the bug.
+
+BEFORE / AFTER (same file, same prompt, same binary flags)
+  prefill   242 tok in 30190.1 ms =  8.0 tok/s
+  prefill   242 tok in 10989.8 ms = 22.0 tok/s      (2.7x)
+  decode    8 tok, 256.5 ms/step = 3.9 tok/s
+  decode    8 tok, 169.6 ms/step = 5.9 tok/s        (1.5x)
+
+  mla_attn component, after: 423 calls, 1318671 us = 13.9% of the run,
+  87.6 GMAC/s = 9.9% of the f32 roofline.
+  The same component before the change was ~22 s of the run (derived above;
+  it could not be read from the profile because it had no row).
+
+REGRESSION CHECK (non-MLA path, E:\camne-1.5b-Q4_K_M.gguf)
+  --cpu-wide, 505-token prompt, 32 decode tokens, 4 runs:
+    223.3 / 216.8 / 221.2 / 217.3 tok/s prefill
+    24.5 / 24.6 / 25.0 / 23.8 tok/s decode
+  Quiet-host reference for the same binary family: 227.8 prefill / 27.9
+  decode. The host has been noisy all session (raw re-runs of one binary
+  span 202-226 prefill); these runs sit inside that band, and the change is
+  not reachable from a non-MLA model.
+
+DEEPSEEK 2
+  GLM-4.7-Flash declares general.architecture=deepseek2 and the lite MLA
+  layout, which is the same dispatch DeepSeek-Coder-V2-Lite uses
+  (mc.mla_layout == MlaLayout::Lite -> be_->mla_attention). This A/B is
+  therefore the deepseek2 A/B; the next run in this session repeats it on
+  DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M directly.
+
+WHAT REMAINS AFTER THIS
+  GLM CPU prefill is now dominated by the MoE expert GEMMs:
+    gemm_q4k_i8_rN  4416 ops, 5284.8 ms = 60.8% at 122.0 GMAC/s (7.5% peak)
+  decode is dominated entirely by the expert GEMV:
+    gemm_q4k_i8_r1  311 us/op at ~5.7 GB/s per 1.77 MiB slice
+  Both are the next target; MLA is no longer on the critical path.

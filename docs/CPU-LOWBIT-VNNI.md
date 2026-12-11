@@ -460,3 +460,31 @@ quiet five-run) and 27.9 decode; exact `--cpu` 224.1. The later raw runs on
 the same binary fluctuated 202-226 prefill / 20.8-27.0 decode as the host got
 noisy, so the quiet medians are the reference. Against llama 277.32/33.47 the
 target is still not met.
+
+### MLA lite layout: the 22 s that had no profile row
+
+GLM-4.7-Flash (general.architecture=deepseek2, MLA lite) CPU prefill was
+242 tok in 30.2 s. The scalar body in `CpuBackend::mla_attention` recomputed
+the 512x128 f16 absorb and every key's RoPE per (row, head), and the path
+registered no KRK_KPROF component, so the profile accounted 8.7 s and 21.5 s
+belonged to no row. A 6/62/242-token scaling run put the slope at 114 ms/token
+(2.4 s fixed), i.e. 27.6 s was per-token work.
+
+The batched body (`mla_attention_batch`) makes the absorb and the output
+projection per-head GEMMs over a block of rows, rotates each key once per
+position for all heads, and runs the score/sum on the existing AVX2 dots.
+The weighted sum keeps t-outer order (bit-identical); the oracle test holds
+the reductions to 2e-5.
+
+| GLM-4.7-Flash CPU, 242-token prompt | before | after |
+|---|---:|---:|
+| prefill | 8.0 tok/s (30.19 s) | **22.0 tok/s (10.99 s)** |
+| decode | 3.9 tok/s (256.5 ms/step) | **5.9 tok/s (169.6 ms/step)** |
+| mla_attn row | absent (invisible) | 1.32 s, 13.9%, 87.6 GMAC/s |
+
+Suite 8323/8323. Non-MLA 1.5B arm re-measured 217-223 prefill / 23.8-25.0
+decode, inside the host's noise band. Trace: docs/traces/mla-batch-2026-12-11.log.
+
+Reference on the same file, llama.cpp CPU: pp256 55.06, tg8 14.74. The next
+gap is not MLA -- it is the expert materialization: gemm_q4k_i8_r1 moves
+1.77 MiB per 259-311 us (5.7-6.8 GB/s) and is the whole decode step.

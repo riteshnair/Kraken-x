@@ -347,6 +347,97 @@ __attribute__((target("avx2,fma"))) inline f32 attn_dot_avx2(const f32 *a,
     return s;
 }
 
+// MLA's absorb and output projection are AXPYs over one row of the head's f16
+// table: `dst[k] += f * W[dd][k]` for the absorb (f is one query feature) and
+// `dst[k] += p * c[k]` for the weighted sum. AVX2+F16C converts eight halves
+// per instruction. mul+add rather than FMA on purpose: the per-feature
+// accumulation order and rounding then match the scalar reference, which is
+// what the absorbed-oracle test compares against.
+#if defined(KRK_ATTN_AVX2)
+__attribute__((target("avx2,fma,f16c"))) inline void mla_axpy_f16(
+    f32 *dst, const u16 *src, i64 n, f32 f) {
+    const __m256 vf = _mm256_set1_ps(f);
+    i64 i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m128i h =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
+        const __m256 wv = _mm256_cvtph_ps(h);
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_mul_ps(vf, wv),
+                                                _mm256_loadu_ps(dst + i)));
+    }
+    for (; i < n; i++) dst[i] += f * fp16_to_fp32(src[i]);
+}
+__attribute__((target("avx2,fma"))) inline void mla_axpy_f32(
+    f32 *dst, const f32 *src, i64 n, f32 f) {
+    const __m256 vf = _mm256_set1_ps(f);
+    i64 i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(
+            dst + i, _mm256_add_ps(_mm256_mul_ps(vf, _mm256_loadu_ps(src + i)),
+                                   _mm256_loadu_ps(dst + i)));
+    for (; i < n; i++) dst[i] += f * src[i];
+}
+#else
+inline void mla_axpy_f16(f32 *dst, const u16 *src, i64 n, f32 f) {
+    for (i64 i = 0; i < n; i++) dst[i] += f * fp16_to_fp32(src[i]);
+}
+inline void mla_axpy_f32(f32 *dst, const f32 *src, i64 n, f32 f) {
+    for (i64 i = 0; i < n; i++) dst[i] += f * src[i];
+}
+#endif
+
+inline f32 mla_dot(const f32 *a, const f32 *b, i64 n) {
+#if defined(KRK_ATTN_AVX2)
+    return attn_dot_avx2(a, b, n);
+#else
+    f32 s = 0.0f;
+    for (i64 i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+#endif
+}
+
+// One row of the head's f16 output table against the latent vector.
+#if defined(KRK_ATTN_AVX2)
+__attribute__((target("avx2,fma,f16c"))) inline f32 mla_dot_f16(
+    const f32 *a, const u16 *b, i64 n) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    i64 i = 0;
+    for (; i + 16 <= n; i += 16) {
+        a0 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(a + i),
+            _mm256_cvtph_ps(
+                _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i))),
+            a0);
+        a1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(a + i + 8),
+            _mm256_cvtph_ps(
+                _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i + 8))),
+            a1);
+    }
+    for (; i + 8 <= n; i += 8)
+        a0 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(a + i),
+            _mm256_cvtph_ps(
+                _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i))),
+            a0);
+    a0 = _mm256_add_ps(a0, a1);
+    __m128 lo = _mm256_castps256_ps128(a0);
+    __m128 hi = _mm256_extractf128_ps(a0, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    f32 s = _mm_cvtss_f32(lo);
+    for (; i < n; i++) s += a[i] * fp16_to_fp32(b[i]);
+    return s;
+}
+#else
+inline f32 mla_dot_f16(const f32 *a, const u16 *b, i64 n) {
+    f32 s = 0.0f;
+    for (i64 i = 0; i < n; i++) s += a[i] * fp16_to_fp32(b[i]);
+    return s;
+}
+#endif
+
 // 64 dimensions of q, held in REGISTERS across every key of the row.
 //
 // The obvious inner loop reloads q for each key, and that is the whole cost:
@@ -3578,9 +3669,149 @@ public:
                 });
     }
 
+    // ---- MLA lite layout, batched body -----------------------------------
+    //
+    // The scalar reference below is exact and serves the multi-region case,
+    // but it recomputes two things per (row, head) that do not depend on the
+    // unit: the absorb of q_nope against that head's f16 table (nope*kv MACs,
+    // inside the `k` loop of every unit) and the RoPE rotation of every cached
+    // key. Measured on GLM-4.7-Flash CPU prefill (deepseek2 MLA, 20/1 heads,
+    // kv 512+64): 92 of 114 ms/token sat here, invisible because the path
+    // registered no profile component at all.
+    //
+    // This body makes the two shared pieces batch-wide work:
+    //   * the absorb and the output projection are per-head GEMMs over all
+    //     rows, so each f16 table is walked once per task from L2 instead of
+    //     once per (row, head);
+    //   * a position's decoupled key is rotated ONCE and every head reuses it;
+    //   * score/sum run on the same AVX2 dots the ordinary attention path
+    //     uses.
+    // The weighted sum keeps the scalar t-outer accumulation order, so it is
+    // bit-identical; the absorb too (k-outer, dd-inner). Only the two
+    // reduction orders move, which the absorbed-oracle test holds to 2e-5.
+    void mla_attention_batch(void *out, const void *q, const void *cache,
+                             const void *wkv_b, const MlaDesc &d) {
+        const f32 *qf = static_cast<const f32 *>(q);
+        const f32 *cf = static_cast<const f32 *>(cache);
+        const u16 *w = static_cast<const u16 *>(wkv_b);
+        f32 *of = static_cast<f32 *>(out);
+        const i64 nh = d.n_head, qk = d.qk, nope = d.nope, rope = d.rope;
+        const i64 kv = d.kv_lora, vd = d.v_dim, hv = nope + vd;
+        const i64 nt = d.n_tok, stride = d.pos_stride, p0 = d.pos0;
+        const i64 npos = p0 + nt;
+        std::vector<f32> qabs(static_cast<size_t>(nt * nh * kv));
+        std::vector<f32> qpe(static_cast<size_t>(nt * nh * rope));
+        std::vector<f32> krot(static_cast<size_t>(npos * rope));
+
+        // (1) absorbed query + rotated q rope. One task owns a block of rows
+        // for one head, so that head's table is read once per block.
+        const i64 rb = 8;
+        const i64 nrb = (nt + rb - 1) / rb;
+        par_for(nh * nrb, 1, 2.0 * static_cast<f64>(nt) * nh * (nope + vd) * kv,
+                [&](i64 b, i64 e) {
+                    for (i64 task = b; task < e; task++) {
+                        const i64 h = task / nrb;
+                        const i64 r0 = (task - h * nrb) * rb;
+                        const i64 r1 = std::min(nt, r0 + rb);
+                        for (i64 r = r0; r < r1; r++) {
+                            const f32 *qn = qf + (r * nh + h) * qk;
+                            f32 *dst = qabs.data() + (r * nh + h) * kv;
+                            std::memset(dst, 0,
+                                        static_cast<size_t>(kv) * sizeof(f32));
+                            for (i64 dd = 0; dd < nope; dd++)
+                                mla_axpy_f16(dst, w + (h * hv + dd) * kv, kv,
+                                             qn[dd]);
+                            const i64 pos = p0 + r;
+                            const f32 *qr = qn + nope;
+                            f32 *qp = qpe.data() + (r * nh + h) * rope;
+                            for (i64 i = 0; i < rope; i += 2) {
+                                const f32 th =
+                                    static_cast<f32>(pos) * d.inv_freq[i / 2];
+                                const f32 cs = std::cos(th), sn = std::sin(th);
+                                qp[i] = qr[i] * cs - qr[i + 1] * sn;
+                                qp[i + 1] = qr[i] * sn + qr[i + 1] * cs;
+                            }
+                        }
+                    }
+                });
+
+        // (2) rotate each cached key ONCE. Key t is rotated at position t --
+        // the scalar body does the same, inside the per-head loop.
+        par_for(npos, 16, 2.0 * static_cast<f64>(npos) * rope,
+                [&](i64 b, i64 e) {
+                    for (i64 t = b; t < e; t++) {
+                        const f32 *kpe = cf + t * stride + kv;
+                        f32 *dst = krot.data() + t * rope;
+                        for (i64 i = 0; i < rope; i += 2) {
+                            const f32 th =
+                                static_cast<f32>(t) * d.inv_freq[i / 2];
+                            const f32 cs = std::cos(th), sn = std::sin(th);
+                            const f32 a = kpe[i], bb = kpe[i + 1];
+                            dst[i] = a * cs - bb * sn;
+                            dst[i + 1] = a * sn + bb * cs;
+                        }
+                    }
+                });
+
+        // (3) score, softmax, weighted sum, output projection.
+        const i64 units = nt * nh;
+        par_for(units, 1,
+                4.0 * static_cast<f64>(units) * static_cast<f64>(npos) * kv,
+                [&](i64 b, i64 e) {
+                    std::vector<f32> sc, cv;
+                    cv.resize(static_cast<size_t>(kv));
+                    for (i64 u = b; u < e; u++) {
+                        const i64 r = u / nh;
+                        const i64 h = u - r * nh;
+                        const i64 nk = p0 + r + 1; // causal
+                        const f32 *qa = qabs.data() + (r * nh + h) * kv;
+                        const f32 *qp = qpe.data() + (r * nh + h) * rope;
+                        const f32 *cbase = cf;
+                        sc.resize(static_cast<size_t>(nk));
+                        f32 mx = -1e30f;
+                        for (i64 t = 0; t < nk; t++) {
+                            const f32 *c = cbase + t * stride;
+                            f32 s = mla_dot(qa, c, kv) +
+                                    mla_dot(qp, krot.data() + t * rope, rope);
+                            s *= d.scale;
+                            sc[static_cast<size_t>(t)] = s;
+                            if (s > mx) mx = s;
+                        }
+                        f32 sum = 0.0f;
+                        for (i64 t = 0; t < nk; t++) {
+                            const f32 ex = std::exp(sc[static_cast<size_t>(t)] - mx);
+                            sc[static_cast<size_t>(t)] = ex;
+                            sum += ex;
+                        }
+                        std::memset(cv.data(), 0,
+                                    static_cast<size_t>(kv) * sizeof(f32));
+                        for (i64 t = 0; t < nk; t++)
+                            mla_axpy_f32(cv.data(), cbase + t * stride, kv,
+                                         sc[static_cast<size_t>(t)] / sum);
+                        f32 *oh = of + (r * nh + h) * vd;
+                        for (i64 dd = 0; dd < vd; dd++)
+                            oh[dd] = mla_dot_f16(cv.data(),
+                                                 w + (h * hv + nope + dd) * kv, kv);
+                    }
+                });
+    }
+
     void mla_attention(void *out, const void *q, const void *cache,
                        const void *wkv_b, const MlaDesc &d) override {
+        // The latent path registers no component without this: on GLM-4.7
+        // Flash CPU prefill the missing row was 92 of 114 ms/token.
+        const f64 mla_units = static_cast<f64>(d.n_tok) * d.n_head;
+        const f64 mla_keys = static_cast<f64>(d.pos0 + d.n_tok);
+        KRK_KTIME_MAC("mla_attn",
+                      mla_units *
+                          (2.0 * mla_keys * d.kv_lora + mla_keys * d.rope +
+                           static_cast<f64>(d.nope + d.v_dim) * d.kv_lora),
+                      isa_peak_gmacs(false));
         npu_flush_();
+        if (!d.row_pos && !d.row_kv_base && d.n_tok > 0) {
+            mla_attention_batch(out, q, cache, wkv_b, d);
+            return;
+        }
         const f32 *qf = static_cast<const f32 *>(q);
         const f32 *cf = static_cast<const f32 *>(cache);
         const u16 *w = static_cast<const u16 *>(wkv_b);
