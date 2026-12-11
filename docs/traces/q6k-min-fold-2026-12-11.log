@@ -1,0 +1,27 @@
+Q6_K min-term fold; 1.5B prefill 218 -> 226 -- 2026-12-11
+
+The 1.5B's Q6_K prefill was measured at 212.3 GMAC/s, half the Q4_K path's
+422.7, for 12.2% of the run. Its tile had the same defect the Q4_K tile lost
+earlier: the min term paid hsum8_i32 (extract + two hadds) per row per
+256-value block. Folded into four f32 lanes and reduced once per row at the end
+of the tile, exactly as in dot_q4_K_q8_k_xR.
+
+  q6k_rN      212.3 -> 225.7 GMAC/s   (+6%, 505-token prefill)
+
+  end to end, --cpu-wide, 505-token prompt, three runs:
+    prefill  218.2-224.9  ->  229.2 / 225.3 / 225.8   (median 225.8)
+    decode    24.7        ->   26.1 / 25.4 / 25.6    (median 25.6)
+  suite 8323/8323, text unchanged.
+
+Against llama on this file: 277.32 / 33.47 -> 1.23x / 1.31x (was 1.27x / 1.36x).
+
+WHAT THIS DID NOT CLOSE. Q6_K is still 225.7 against Q4_K's 422.7, and the
+obvious explanations are ruled out:
+  * krows=8 (fewer live accumulators) gives 223.4 -- no better than 16;
+  * the 6-bit unpack is built ONCE per block (qv[8]) and reused for all 16
+    rows, so it is 56 instructions per 256-value block against the dot's
+    256 -- ~18%, not the 47% that separates the two rates.
+The remaining suspect is register pressure in the row loop: qv[8] + scv[8] +
+scv16 + sum[16] is 33 live YMM against 16, and Q6_K needs one more register
+than Q4_K for the scale vector. Localising that needs a Q6_K tile microbench
+(the Q4_K one exists as KRK_BENCH_TILE), which is the next step.

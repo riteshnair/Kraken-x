@@ -4488,10 +4488,13 @@ KRK_TARGET_ATTR("avx2,fma") static void dot_q6_K_q8_k_xR(
     i64 rstride, i64 dstride, i64 bstride, f32 *out, i64 out_stride) {
     static_assert(ROWS == 8 || ROWS == 16 || ROWS == 32, "xR tile");
     __m256 sum[ROWS];
-    f32 sub[ROWS];
+    // The min term in FOUR f32 lanes, as in the Q4_K tile: the scalar form paid
+    // hsum8_i32 (extract + two hadds) per row per 256-value block. Q6_K runs at
+    // half the Q4_K rate and this chain is one of the reasons.
+    __m256 subv[ROWS];
     for (int r = 0; r < ROWS; r++) {
         sum[r] = _mm256_setzero_ps();
-        sub[r] = 0.0f;
+        subv[r] = _mm256_setzero_ps();
     }
     for (i64 nb = 0; nb < n / 256; nb++, w += 210) {
         const f32 d = fp16_to_fp32(static_cast<u16>(w[208] | (w[209] << 8)));
@@ -4529,9 +4532,9 @@ KRK_TARGET_ATTR("avx2,fma") static void dot_q6_K_q8_k_xR(
             const f32 dxr = dx[static_cast<i64>(r) * dstride + nb];
             sum[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a),
                                      _mm256_set1_ps(d * dxr), sum[r]);
-            sub[r] += d * dxr * 32.0f *
-                      static_cast<f32>(hsum8_i32(
-                          _mm256_madd_epi16(bsv, scv16)));
+            subv[r] = _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(_mm256_madd_epi16(bsv, scv16)),
+                _mm256_set1_ps(d * dxr * 32.0f), subv[r]);
         }
     }
     for (int r = 0; r < ROWS; r++) {
@@ -4540,8 +4543,12 @@ KRK_TARGET_ATTR("avx2,fma") static void dot_q6_K_q8_k_xR(
         lo = _mm_add_ps(lo, hi);
         lo = _mm_hadd_ps(lo, lo);
         lo = _mm_hadd_ps(lo, lo);
+        __m128 sh = _mm_add_ps(_mm256_castps256_ps128(subv[r]),
+                               _mm256_extractf128_ps(subv[r], 1));
+        sh = _mm_hadd_ps(sh, sh);
+        sh = _mm_hadd_ps(sh, sh);
         out[static_cast<i64>(r) * out_stride] =
-            _mm_cvtss_f32(lo) - sub[r];
+            _mm_cvtss_f32(lo) - _mm_cvtss_f32(sh);
     }
 }
 
