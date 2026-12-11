@@ -6110,6 +6110,31 @@ double probe_int8_bw_gmacs() { return 0.0; }
 
 // Reported by the CPU backend so the trace's %peak column is against this
 // host, at this kernel width, with every core it has.
+// The SIMD rung this binary will actually ENTER on this host, highest first.
+// Every rung is compiled in (the kernels carry target attributes); the
+// __builtin_cpu_supports() checks are what choose. On the dev box (Ryzen 5
+// 5600X, znver3) that is AVX2 256-bit + FMA3 + F16C: avx512f/bw/vl/vnni are all
+// absent and AVX-VNNI shipped with Zen 4, so AVX2 is the highest rung this part
+// has. Printed at startup so "packed-math" is never mistaken for "scalar".
+const char *cpu_isa_string() {
+#if defined(__GNUC__) || defined(__clang__)
+    static const char *s = [] {
+        if (cpu_has_vnni()) return "AVX-512 VNNI (vpdpbusd)";
+        if (__builtin_cpu_supports("avx512f") &&
+            __builtin_cpu_supports("avx512bw"))
+            return "AVX-512F/BW";
+        if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
+            return __builtin_cpu_supports("f16c") ? "AVX2 256-bit + FMA3 + F16C"
+                                                  : "AVX2 256-bit + FMA3";
+        if (__builtin_cpu_supports("avx")) return "AVX";
+        return "scalar";
+    }();
+    return s;
+#else
+    return "unknown (MSVC build)";
+#endif
+}
+
 double isa_peak_gmacs(bool int8) {
     // Off unless something is going to print it: a probe is a few milliseconds
     // of the user's run and a normal run must not pay for it.

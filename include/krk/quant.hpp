@@ -268,6 +268,10 @@ bool vec_dot_avx2();
 // int8=true is the u8*i8 dot rate, false the f32 FMA rate. Used by the
 // component trace so a "%peak" is a measurement and not a datasheet.
 double isa_peak_gmacs(bool int8);
+// The SIMD rung the binary actually enters on this host (highest first), e.g.
+// "AVX2 256-bit + FMA3 + F16C" on a Zen 3 part: AVX-512 and AVX-VNNI are
+// runtime-gated target-attribute paths, and this says which one wins.
+const char *cpu_isa_string();
 
 void set_vec_dot_int8(bool on);
 bool vec_dot_int8();

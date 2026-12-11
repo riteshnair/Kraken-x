@@ -1,0 +1,29 @@
+CPU ISA report: the highest extension this host has, named at startup -- 2026-12-11
+
+The startup line called a CPU "no WMMA -- falling back to packed-math kernels".
+WMMA is a GPU matrix-core instruction; on a CPU the message is both wrong and
+silent about what the kernels actually do.
+
+Probed this host (gcc __builtin_cpu_supports, Ryzen 5 5600X):
+  sse4.2 yes | avx yes | avx2 yes | fma yes | f16c yes | bmi2 yes
+  avx512f no | avx512bw no | avx512vl no | avx512vnni no | avxvnni no
+
+So AVX2 256-bit + FMA3 + F16C IS the highest rung, and it is what the build
+selects: -march=native for krk_core, KRK_DOT_AVX2=1 by default, and the
+AVX-512/VNNI kernel bodies compile in but are entered only through
+cpu_has_vnni()/__builtin_cpu_supports, so this part never executes them.
+
+  new line: device CPU: no WMMA (CPU, as expected); SIMD rung = AVX2 256-bit
+            + FMA3 + F16C
+  GPU backends keep the packed-math warning.
+
+On "two 256-bit pipes instead of one 512-bit": that is already the execution
+model, and it is why the kernel is at its ceiling rather than width-starved.
+The stripped dot measures 105.7 GMAC/s against a 112 GMAC/s issue bound that
+assumes 4 IPC on two 256-bit pipes = 94%; AVX-512 would not widen a 5600X (it
+has none), and VNNI's gain is instruction count (one vpdpbusd per 32 MAC
+instead of maddubs+madd), which 256-bit AVX2 cannot emulate -- AVX-VNNI is Zen 4.
+The tile rows (KRK_BENCH_TILE): shipped x16 425.08 ns / 77.1 GMAC/s, x8 222.42
+/ 73.7, x32 969.08 / 67.6 (spills), Q6_K x16 469.50 / 69.8.
+
+Suite 8322/8322.

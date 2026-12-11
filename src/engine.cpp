@@ -820,8 +820,15 @@ bool Engine::init(Backend *be, const EngineConfig &cfg, std::string *err) {
     if (cfg_.threads > 0)
         Pool::get().set_workers(cfg_.threads);
     if (!be_->caps().has_wmma) {
-        KRK_WARN("device %s (%s) has no WMMA — falling back to packed-math kernels",
-                 be_->caps().name.c_str(), be_->caps().gfx.c_str());
+        // On a CPU "no WMMA" is not a downgrade: WMMA is a GPU matrix-core
+        // instruction. Report the rung the kernels actually enter instead of
+        // calling AVX2 256-bit "packed-math" and leaving it ambiguous.
+        if (be_->has_device_memory())
+            KRK_WARN("device %s (%s) has no WMMA — falling back to packed-math kernels",
+                     be_->caps().name.c_str(), be_->caps().gfx.c_str());
+        else
+            KRK_INFO("device %s: no WMMA (CPU, as expected); SIMD rung = %s",
+                     be_->caps().name.c_str(), krk::cpu_isa_string());
     }
 
     const Timer load_timer;
