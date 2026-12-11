@@ -808,6 +808,11 @@ if(KRK_HIP_AVAILABLE)
     add_executable(kraken-probe-q4kx8 tools/probe_q4k_x8.cpp)
     target_link_libraries(kraken-probe-q4kx8 PRIVATE krk_core)
 
+    # The q8_k activation tier for Q4_K: correctness against dequant_row, then
+    # the 8960x1536 x 505-row prefill shape.
+    add_executable(kraken-bench-q4k-k tools/bench_q4k_k.cpp)
+    target_link_libraries(kraken-bench-q4k-k PRIVATE krk_core)
+
     add_executable(kraken-bench tools/bench_ops.cpp)
     target_link_libraries(kraken-bench PRIVATE krk_core krk_hip)
 

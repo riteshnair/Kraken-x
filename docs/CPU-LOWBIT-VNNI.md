@@ -128,3 +128,87 @@ Still open: Q6_K has no x32/x64 tile; attention is still 13 GMAC/s against a
 ~0.83 s dot roofline; and pp501 72.5 is 3.9x behind llama.cpp's 281.5. The next
 step is a repacked Q4_K/Q6_K layout that decodes once per **batch**, not once
 per 32 rows, which is what llama.cpp's `GGML_USE_CPU_REPACK` does.
+
+---
+
+## 2026-12-11 (later): the q8_k scale-fold tier and the paged-KV attention fix
+
+Two independent bottlenecks were removed after the section above. Both are
+measured on the same 1.5B Q4_K_M file and the same 5600X; llama.cpp is the
+MSVC CPU-only build `c81901a57`.
+
+### Q4_K: fold the six-bit scales in int16 (q8_k activations)
+
+The per-32 activation scale cannot be factored out of a block, so the old
+kernel paid a f32 convert + multiply per 32-value sub-block. `quantize_q8_row_k`
+uses ONE scale per 256 values (llama.cpp's q8_K convention), which lets
+`dot_q4_K_q8_k_x8/x16/x32` accumulate `sum(sc_s * (q.x))` in int32 with
+`vpmaddubsw` + `vpmaddwd`; only the per-block f16 `d` is applied in f32. The
+`dmin` term is one `vpmaddwd` of the activation's per-32 sums against the eight
+mins. No weight dequantization, no requantization.
+
+| arm | GMAC/s (single thread) | note |
+|---|---:|---|
+| `dot_q4_K_q8_sx_x32` (old default) | 55.0 | per-sub-block f32 epilogue |
+| `dot_q4_K_q8_k_x8` (new) | 103.4 | **1.88x** |
+| `dot_q4_K_q8_k_x16`, 12 threads | 566.8 | 8960x1536, 505 rows |
+
+Correctness (`kraken-bench-q4k-k`): the new kernel against
+`dequant_row(Q4_K)` dotted with the dequantized activation under f64 is
+**3.7e-7 worst relative** over 8 rows; the per-block scalar decomposition and
+the kernel agree to the last f32 bit for one block (55.6562233 vs 55.6562224
+after 6 blocks).
+
+Through the real `Backend::gemm_group` on the prefill shapes (505 rows):
+
+| shape | ms | GFLOP/s |
+|---|---:|---:|
+| qkv 3 x 1536x1536 | 11.9 | 599 |
+| o 1 x 1536x1536 | 4.1 | 579 |
+| gate/up 2 x 8960x1536 | 39.9 | 696 |
+| down 1 x 1536x8960 | 23.8 | 584 |
+
+The model's `gemm_q4k_i8_rN` fell from 3.89 s to **2.92 s** (the remaining
+difference from the table is the per-call activation quantize and the
+`rows % kt` tail). `KRK_CPU_Q4K_KSCALE=0` selects the previous per-32 tier;
+`KRK_CPU_DOT_EXACT=1` restores the oracle chain. `KRK_CPU_Q4K_KROWS` is 8/16/32
+(16 default).
+
+### Attention: the default paged+packed cache was taking the scalar body
+
+The 12-token/28-layer trace put attention at 13 GMAC/s. The cause was not the
+AVX2 body: the default cache is **paged** and **turbo3**, and both the paged
+branch and the packed branch returned before the vector row. The gather arm now
+
+- resolves paged rows through the page table (a page is just a row pointer),
+- decodes each packed turbo3/rot4 row ONCE per (head, key) into a contiguous
+  rotated-basis tile, then runs the same `attn_row_avx2_q` body as the f32
+  cache, un-rotating once per row,
+- runs for `n_tok == 1` as well, so chunk 1 and chunk 8 use the same
+  arithmetic (the chunk gate is what caught the first version).
+
+| attention, 505-token prefill | time | GMAC/s |
+|---|---:|---:|
+| before | 1.76 s | 12.9 |
+| after | **0.23 s** | 95.5 |
+
+### End to end
+
+| 1.5B Q4_K_M, 505-token prompt | prefill | decode |
+|---|---:|---:|
+| start of day (docs table) | 72.5-73.2 | 25.0-25.5 |
+| after Q4_K q8_k + attention | **111.5 tok/s** | 16.5 tok/s |
+| same, `KRK_CPU_ATTN_GATHER=0` | 91.6 | 24.2 |
+
+Prefill is **+52%**. Decode trades 28% for the chunk-invariant vector body;
+`KRK_CPU_ATTN_GATHER=0` restores the scalar decode arm at 24.2 tok/s.
+
+Breakdown at 111.5 tok/s: Q4_K GEMM 2.92 s, Q6_K 1.03 s, attention 0.23 s,
+everything else 0.35 s. llama.cpp CPU `pp512` on the same box is **277.3
+tok/s** (tg32 33.5), so this is still 2.5x behind. The next target is Q6_K:
+97 GMAC/s with a per-four biased sum and a f32 epilogue per 32 values, the same
+shape the Q4_K tier just fixed.
+
+Suite: **8,323/8,323**. Traces: `docs/traces/q4k-k-kernel-2026-12-11.log`,
+`q4k-k-group-2026-12-11.log`, `camne-q4k-k-attn-2026-12-11.log`,
+`tests-8323-2026-12-11.log`, `llama-cpu-camne-2026-12-11.log`.

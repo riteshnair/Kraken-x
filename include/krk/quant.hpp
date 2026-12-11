@@ -314,6 +314,30 @@ void dot_q4_K_q8_sx_x32(const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx,
 void dot_q4_K_q8_sx_x64(const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx,
                         i64 n, i64 rstride, i64 dstride, i64 sstride, f32 *out,
                         i64 out_stride);
+// One f32 activation scale per 256-value super-block (llama.cpp's q8_K
+// convention) plus the per-32 integer sums the dmin term needs. The single
+// scale is what lets the Q4_K kernel fold the weight's six-bit sub-block
+// scales into int16 and defer the f32 multiply to one step per block: the
+// per-32 dx of `quantize_q8_row_sx` cannot be factored out of the block.
+void quantize_q8_row_k(const f32 *x, i64 n, i8 *xq, f32 *dx, i16 *bs);
+// Eight activation rows against one Q4_K weight row with the weight scales
+// folded in int16 (vpmaddwd), so the per-sub-block epilogue is an integer add
+// instead of a f32 convert/multiply. Requires the q8_k sidecar above.
+void dot_q4_K_q8_k_x8(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                      i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                      i64 out_stride);
+// Wider tiles: the block decode and the weight read are shared by 16/32 rows,
+// which is the L3 lever once the kernel is no longer arithmetic bound.
+void dot_q4_K_q8_k_x16(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                       i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                       i64 out_stride);
+void dot_q4_K_q8_k_x32(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                       i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                       i64 out_stride);
+// One row, same sidecar. Used for the prefill tail (rows % 8) so the whole
+// Q4_K path reads one activation format.
+f32 dot_q4_K_q8_k_1(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                    i64 n);
 f32 dot_q4_K_q8(const u8 *w, const i8 *xq, const f32 *dx, i64 n);
 // The same dot with four accumulation chains instead of one. The serial form
 // is a 16-deep FMA dependency chain per 256-value block and measures 0.77% of

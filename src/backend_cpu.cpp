@@ -161,6 +161,34 @@ inline i64 cpu_q4k_tile() {
     return v;
 }
 
+// The q8_k activation tier: ONE scale per 256 values, which is what lets the
+// Q4_K kernel fold the weight's six-bit sub-block scales into int16 and pay
+// one f32 convert per block instead of eight. It is not bit-identical to the
+// per-32 tier; KRK_CPU_DOT_EXACT=1 is the oracle and KRK_CPU_Q4K_KSCALE=0
+// selects the previous (per-32) batched tier.
+inline bool cpu_q4k_kscale() {
+    static const bool v = [] {
+        const char *x = std::getenv("KRK_CPU_DOT_EXACT");
+        if (x && x[0] != '\0' && x[0] != '0') return false;
+        const char *e = std::getenv("KRK_CPU_Q4K_KSCALE");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+
+// Rows per weight-block read for the q8_k tier. 16 is the default: it halves
+// the matrix traffic of the 8-row tile, and 32 adds accumulator spills without
+// paying for them yet on this host. KRK_CPU_Q4K_KROWS=8|16|32 is the A/B knob.
+inline i64 cpu_q4k_krows() {
+    static const i64 v = [] {
+        const char *e = std::getenv("KRK_CPU_Q4K_KROWS");
+        const long n = e ? std::atol(e) : 16;
+        if (n == 8 || n == 16 || n == 32) return static_cast<i64>(n);
+        return static_cast<i64>(16);
+    }();
+    return v;
+}
+
 // Parallel-for over disjoint index ranges. `est_flops` gates pool use;
 // the serial fallback skips std::function construction entirely.
 template <class F>
@@ -530,16 +558,17 @@ inline AttnRange attn_range(const AttnDesc &d, i64 t) {
 // is what lets one body read either the cache in place (row_stride =
 // pos_stride, 3072 B on this model) or a gathered tile (row_stride = hd)
 // without a second copy of the arithmetic.
-__attribute__((target("avx2,fma"))) void attn_row_f32_avx2(
-    const f32 *qf, const f32 *kbase, const f32 *vbase, i64 row_stride, f32 *of,
-    const AttnDesc &d, i64 t, i64 h, i64 kpos0, const AttnRange &r,
-    f32 *scores) {
+// The row body with the query vector and its output row already resolved.
+// f32 attention resolves them from (token, head); the packed-KV path feeds a
+// ROTATED query and un-rotates the output once, so it needs them as inputs.
+__attribute__((target("avx2,fma"))) void attn_row_avx2_q(
+    const f32 *qh, i64 h, const f32 *kbase, const f32 *vbase, i64 row_stride,
+    f32 *oh, const AttnDesc &d, i64 kpos0, const AttnRange &r, f32 *scores) {
     const i64 hd = d.hd;
     const i64 n_vis = r.n_vis;
     if (n_vis <= 0) return;
     const i64 m0 = r.m0;
     const i64 m1 = r.m1;
-    const f32 *qh = qf + t * (d.n_head * hd) + h * hd;
 
     // 64-dimension chunks with q resident in registers; anything left over takes
     // the generic dot. The mask is applied in the second pass so the hot loop
@@ -595,7 +624,6 @@ __attribute__((target("avx2,fma"))) void attn_row_f32_avx2(
     const f32 sink_logit = d.sinks ? d.sinks[h] : 0.0f;
     if (sink_logit != 0.0f) sum += std::exp(sink_logit - mx);
     const f32 inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-    f32 *oh = of + t * (d.n_head * hd) + h * hd;
 
     // Chunks of 64 output dimensions in eight live accumulators; the j order is
     // untouched, so this is the scalar sum, eight dimensions at a time.
@@ -655,6 +683,17 @@ __attribute__((target("avx2,fma"))) void attn_row_f32_avx2(
             acc += scores[j] * inv * vj[0];
         oh[i] = acc;
     }
+}
+
+// One (token, head) row on the f32 cache: resolve q and the output row from the
+// token/head indices, then run the shared body.
+__attribute__((target("avx2,fma"))) void attn_row_f32_avx2(
+    const f32 *qf, const f32 *kbase, const f32 *vbase, i64 row_stride, f32 *of,
+    const AttnDesc &d, i64 t, i64 h, i64 kpos0, const AttnRange &r,
+    f32 *scores) {
+    attn_row_avx2_q(qf + t * (d.n_head * d.hd) + h * d.hd, h, kbase, vbase,
+                    row_stride, of + t * (d.n_head * d.hd) + h * d.hd, d, kpos0,
+                    r, scores);
 }
 #endif // KRK_ATTN_AVX2
 
@@ -1324,11 +1363,26 @@ public:
         const bool q20_64 = twt == DType::Q2_0_64;
         const bool q2k = twt == DType::Q2_K;
         const bool q3k = twt == DType::Q3_K;
+        // Q4_K's q8_k tier: one scale per 256 values. Different arithmetic
+        // order from the per-32 tier, so the exact chain stays the oracle.
+        const bool kscale = q4k && cpu_q4k_kscale();
+        std::vector<i8> xk;
+        std::vector<f32> xdk;
+        std::vector<i16> xbk;
         if (q6) xsq.resize(static_cast<size_t>(rows * (n_in / 4)));
-        else if (!(q80 || tq1 || ptq1 || tq2 || i2s || pq2 || q20 || q20_64 || q2k || q3k))
+        else if (!kscale && !(q80 || tq1 || ptq1 || tq2 || i2s || pq2 || q20 || q20_64 || q2k || q3k))
             xsx.resize(static_cast<size_t>(rows * nb));
+        if (kscale) {
+            xk.resize(static_cast<size_t>(rows * n_in));
+            xdk.resize(static_cast<size_t>(rows * nb));
+            xbk.resize(static_cast<size_t>(rows * nb * 8));
+        }
         for (i64 r = 0; r < rows; r++) {
-            if (q6)
+            if (kscale)
+                quantize_q8_row_k(xf + r * n_in, n_in, xk.data() + r * n_in,
+                                  xdk.data() + r * nb,
+                                  xbk.data() + r * nb * 8);
+            else if (q6)
                 quantize_q8_row_sq4(xf + r * n_in, n_in, qx.data() + r * n_in,
                                     dx.data() + r * nb,
                                     xsq.data() + r * (n_in / 4));
@@ -1385,7 +1439,12 @@ public:
                           isa_peak_gmacs(true));
 
             auto dot8 = [&](const u8 *wr, i64 r, i64 o) {
-                if (q3k)
+                if (kscale)
+                    dot_q4_K_q8_k_x8(wr, xk.data() + r * n_in,
+                                     xdk.data() + r * nb, xbk.data() + r * nb * 8,
+                                     n_in, n_in, nb, nb * 8,
+                                     of + r * n_cols + o, n_cols);
+                else if (q3k)
                     dot_q3_K_q8_x8(wr, xqp + r * n_in, xdp + r * nb, n_in, n_in, nb,
                                    of + r * n_cols + o, n_cols);
                 else if (q2k)
@@ -1436,7 +1495,27 @@ public:
                                        xsp + r * nb, n_in, n_in, nb, nb,
                                        of + r * n_cols + o, n_cols);
             };
+            // The q8_k tile: kt rows share one weight-block read. kt=8 is the
+            // same kernel through dot8; 16/32 use the wider wrappers.
+            auto dotk = [&](i64 kt, const u8 *wr, i64 r, i64 o) {
+                const i8 *xr = xk.data() + r * n_in;
+                const f32 *xr_d = xdk.data() + r * nb;
+                const i16 *xr_b = xbk.data() + r * nb * 8;
+                if (kt == 32)
+                    dot_q4_K_q8_k_x32(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                      nb * 8, of + r * n_cols + o, n_cols);
+                else if (kt == 16)
+                    dot_q4_K_q8_k_x16(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                      nb * 8, of + r * n_cols + o, n_cols);
+                else
+                    dot_q4_K_q8_k_x8(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                     nb * 8, of + r * n_cols + o, n_cols);
+            };
             auto dot1 = [&](const u8 *wr, i64 r, i64 o) {
+                if (kscale)
+                    return dot_q4_K_q8_k_1(wr, xk.data() + r * n_in,
+                                           xdk.data() + r * nb,
+                                           xbk.data() + r * nb * 8, n_in);
                 if (q3k) return dot_q3_K_q8(wr, xqp + r * n_in, xdp + r * nb, n_in);
                 if (q2k) return dot_q2_K_q8(wr, xqp + r * n_in, xdp + r * nb, n_in);
                 if (tq1) return dot_tq1_0_q8(wr, xqp + r * n_in, xdp + r * nb, n_in);
@@ -1498,12 +1577,30 @@ public:
                                 row_bytes, o1 - o0, n_in, wsc.data());
                         }
                         i64 r32 = 0;
-                        if (q4k && cpu_q4k_tile() >= 64)
+                        if (kscale) {
+                            const i64 kt = cpu_q4k_krows();
+                            i64 r = 0;
+                            for (; r + kt <= rows; r += kt)
+                                for (i64 o = o0; o < o1; o++)
+                                    dotk(kt, wb + static_cast<size_t>(o) * row_bytes,
+                                         r, o);
+                            for (; r + 8 <= rows; r += 8)
+                                for (i64 o = o0; o < o1; o++)
+                                    dotk(8, wb + static_cast<size_t>(o) * row_bytes,
+                                         r, o);
+                            for (; r < rows; r++)
+                                for (i64 o = o0; o < o1; o++)
+                                    of[r * n_cols + o] =
+                                        dot1(wb + static_cast<size_t>(o) * row_bytes,
+                                             r, o);
+                            continue;
+                        }
+                        if (q4k && !kscale && cpu_q4k_tile() >= 64)
                             for (; r32 + 64 <= rows; r32 += 64)
                                 for (i64 o = o0; o < o1; o++)
                                     dot64(wb + static_cast<size_t>(o) * row_bytes,
                                           r32, o);
-                        if (q4k && cpu_q4k_tile() >= 32)
+                        if (q4k && !kscale && cpu_q4k_tile() >= 32)
                             for (; r32 + 32 <= rows; r32 += 32)
                                 for (i64 o = o0; o < o1; o++)
                                     dot32(wb + static_cast<size_t>(o) * row_bytes,
@@ -1539,9 +1636,16 @@ public:
                 for (i64 o = b; o < e; o++) {
                     const u8 *wr = wb + static_cast<size_t>(o) * row_bytes;
                     i64 r = 0;
-                    if (q4k && cpu_q4k_tile() >= 64)
+                    if (kscale) {
+                        const i64 kt = cpu_q4k_krows();
+                        for (; r + kt <= rows; r += kt) dotk(kt, wr, r, o);
+                        for (; r + 8 <= rows; r += 8) dotk(8, wr, r, o);
+                        for (; r < rows; r++) of[r * n_cols + o] = dot1(wr, r, o);
+                        continue;
+                    }
+                    if (q4k && !kscale && cpu_q4k_tile() >= 64)
                         for (; r + 64 <= rows; r += 64) dot64(wr, r, o);
-                    if (q4k && cpu_q4k_tile() >= 32)
+                    if (q4k && !kscale && cpu_q4k_tile() >= 32)
                         for (; r + 32 <= rows; r += 32) dot32(wr, r, o);
                     for (; r + 8 <= rows; r += 8) dot8(wr, r, o);
                     for (; r < rows; r++) of[r * n_cols + o] = dot1(wr, r, o);
@@ -2510,6 +2614,85 @@ public:
             const f32 *qf = static_cast<const f32 *>(q);
             f32 *of = static_cast<f32 *>(out);
             const i64 units = d.n_tok * d.n_head;
+            // Vector arm for the packed cache. The packed row is decoded ONCE
+            // per (head, key) into a contiguous rotated-basis tile, and the
+            // row body then runs on the same AVX2 code as the f32 cache --
+            // instead of the scalar per-(token,key) decode below, which
+            // re-reads and re-decodes every row for every query. The output is
+            // un-rotated once per row, exactly as the scalar body does. It runs
+            // for n_tok == 1 too: a chunk-1 decode has to take the same path as
+            // a multi-row chunk or the CPU reference stops being chunk-exact.
+#if defined(KRK_ATTN_AVX2)
+            static const bool turbo_vec = [] {
+                const char *e = std::getenv("KRK_CPU_ATTN_SCALAR");
+                if (e && e[0] == '1') return false;
+                return __builtin_cpu_supports("avx2") &&
+                       __builtin_cpu_supports("fma");
+            }();
+            static const bool turbo_gather = [] {
+                const char *e = std::getenv("KRK_CPU_ATTN_GATHER");
+                return !(e && e[0] == '0');
+            }();
+            if (turbo_vec && turbo_gather && !attn_multiseq(d)) {
+                par_for(d.n_head, 1,
+                        4.0 * static_cast<f64>(units) * (d.pos0 + d.n_tok) * hd,
+                        [&](i64 hb, i64 he) {
+                            std::vector<f32> kg, vg, scores, qr;
+                            f32 outrow[256];
+                            for (i64 h = hb; h < he; h++) {
+                                const i64 hkv = n_rep > 0 ? h / n_rep : 0;
+                                const i64 base_j = attn_range(d, 0).j_lo;
+                                const i64 span =
+                                    attn_range(d, d.n_tok - 1).n_keys - base_j;
+                                if (span <= 0 || hd > 256) continue;
+                                const size_t need =
+                                    static_cast<size_t>(span * hd);
+                                if (kg.size() < need) {
+                                    kg.resize(need);
+                                    vg.resize(need);
+                                }
+                                for (i64 j = 0; j < span; j++) {
+                                    const u8 *rk = attn_row_ptr(
+                                                        d, kcache, false, 0,
+                                                        base_j + j) +
+                                                    hkv * rowb;
+                                    const u8 *rv = attn_row_ptr(
+                                                        d, vcache, true, 0,
+                                                        base_j + j) +
+                                                    hkv * rowb;
+                                    krk::pk_decode_row(rk, hd, kind,
+                                                       kg.data() + j * hd);
+                                    krk::pk_decode_row(rv, hd, kind,
+                                                       vg.data() + j * hd);
+                                }
+                                const uint32_t seed = krk::turbo_seed(
+                                    static_cast<i32>(d.layer),
+                                    static_cast<i32>(hkv));
+                                qr.resize(static_cast<size_t>(hd));
+                                for (i64 t = 0; t < d.n_tok; t++) {
+                                    const AttnRange r = attn_range(d, t);
+                                    if (r.n_vis <= 0) continue;
+                                    const i64 pos = attn_pos(d, t);
+                                    scores.resize(
+                                        static_cast<size_t>(r.n_vis));
+                                    const i64 off = (r.j_lo - base_j) * hd;
+                                    krk::turbo_rotate(
+                                        qf + t * (d.n_head * hd) + h * hd,
+                                        qr.data(), hd, seed);
+                                    attn_row_avx2_q(
+                                        qr.data(), h, kg.data() + off,
+                                        vg.data() + off, hd, outrow, d,
+                                        pos - (r.n_vis - 1), r, scores.data());
+                                    krk::turbo_unrotate(
+                                        outrow,
+                                        of + t * (d.n_head * hd) + h * hd, hd,
+                                        seed);
+                                }
+                            }
+                        });
+                return;
+            }
+#endif // KRK_ATTN_AVX2
             par_for(units, 1,
                     4.0 * static_cast<f64>(units) * (d.pos0 + d.n_tok) * hd,
                     [&](i64 b, i64 e) {
@@ -2755,8 +2938,16 @@ public:
         // Multi-sequence batches therefore take the per-row paths below; the
         // copy is an amortisation, not a requirement, and it is the next thing
         // to generalise once the batched path is measured.
-        if (attn_vec && !attn_paged(d) && n_gather > 0 && d.n_tok > 1 &&
-            !attn_multiseq(d)) {
+        //
+        // Paged KV resolves each row through the page table, which is all the
+        // gather needs: the table is a row pointer, not a different layout.
+        // Before this the default paged cache took the scalar path for every
+        // layer and the AVX2 body never ran on it. It runs for n_tok == 1 too,
+        // so a chunk-1 prefill takes the same arithmetic as chunk 8: the
+        // scalar body would otherwise make the CPU reference chunk-dependent.
+        if (attn_vec && n_gather > 0 && !attn_multiseq(d) &&
+            (attn_paged(d) ? (d.page_rows > 0 && d.page_table_stride > 0)
+                           : d.n_tok > 1)) {
             par_for(d.n_head, 1,
                     4.0 * static_cast<f64>(units) * (d.pos0 + d.n_tok) * d.hd,
                     [&](i64 hb, i64 he) {
@@ -2772,15 +2963,41 @@ public:
                                 kg.resize(need);
                                 vg.resize(need);
                             }
-                            const f32 *kb = kc + base_j * d.pos_stride + hkv * d.hd;
-                            const f32 *vb = vc + base_j * d.pos_stride + hkv * d.hd;
-                            for (i64 j = 0; j < span; j++) {
-                                std::memcpy(kg.data() + j * d.hd,
-                                            kb + j * d.pos_stride,
-                                            static_cast<size_t>(d.hd) * sizeof(f32));
-                                std::memcpy(vg.data() + j * d.hd,
-                                            vb + j * d.pos_stride,
-                                            static_cast<size_t>(d.hd) * sizeof(f32));
+                            if (!attn_paged(d)) {
+                                const f32 *kb =
+                                    kc + base_j * d.pos_stride + hkv * d.hd;
+                                const f32 *vb =
+                                    vc + base_j * d.pos_stride + hkv * d.hd;
+                                for (i64 j = 0; j < span; j++) {
+                                    std::memcpy(kg.data() + j * d.hd,
+                                                kb + j * d.pos_stride,
+                                                static_cast<size_t>(d.hd) * sizeof(f32));
+                                    std::memcpy(vg.data() + j * d.hd,
+                                                vb + j * d.pos_stride,
+                                                static_cast<size_t>(d.hd) * sizeof(f32));
+                                }
+                            } else {
+                                const size_t hbytes =
+                                    static_cast<size_t>(hkv * d.hd) * sizeof(f32);
+                                for (i64 j = 0; j < span; j++) {
+                                    const u8 *rk = attn_row_ptr(
+                                        d, kcache, false, 0, base_j + j);
+                                    const u8 *rv = attn_row_ptr(
+                                        d, vcache, true, 0, base_j + j);
+                                    if (rk && rv) {
+                                        std::memcpy(kg.data() + j * d.hd,
+                                                    rk + hbytes,
+                                                    static_cast<size_t>(d.hd) * sizeof(f32));
+                                        std::memcpy(vg.data() + j * d.hd,
+                                                    rv + hbytes,
+                                                    static_cast<size_t>(d.hd) * sizeof(f32));
+                                    } else {
+                                        std::memset(kg.data() + j * d.hd, 0,
+                                                    static_cast<size_t>(d.hd) * sizeof(f32));
+                                        std::memset(vg.data() + j * d.hd, 0,
+                                                    static_cast<size_t>(d.hd) * sizeof(f32));
+                                    }
+                                }
                             }
                             for (i64 t = 0; t < d.n_tok; t++) {
                                 const AttnRange r = attn_range(d, t);

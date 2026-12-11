@@ -1,0 +1,278 @@
+// The q8_k activation tier for Q4_K: correctness against the dequantized
+// reference, then the GEMM shape that the 1.5B prefill actually runs.
+//
+//   1. Does the int16 scale-folded kernel read the block exactly? The oracle
+//      is dequant_row(Q4_K) dotted with the dequantized activation under f64,
+//      so it checks the nibble order, the sub-block scale extraction and the
+//      dmin term, not just a second copy of the same formula.
+//   2. How fast is it against dot_q4_K_q8_sx_x32 on the 8960x1536 x 505-row
+//      shape that dominates the 1.5B prefill?
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <atomic>
+#include <random>
+#include <thread>
+#include <vector>
+
+#include "krk/backend.hpp"
+#include "krk/quant.hpp"
+
+using namespace krk;
+
+static double now_s() {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double>(clock::now().time_since_epoch())
+        .count();
+}
+
+static void fill_q4k(std::vector<uint8_t> &w, int nblocks);
+
+// The shapes the 1.5B prefill issues, through the real Backend::gemm_group.
+// This is the only way to price the grouping, the pool and the per-call
+// barriers together: the kernel probe above is single-column-block.
+static int bench_group() {
+    Backend *be = make_cpu_backend();
+    set_vec_dot_int8(true);
+    const i64 rows = 505;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    struct Shape {
+        const char *name;
+        i64 n_out;
+        i64 n_in;
+        int n_mat;
+    } shapes[] = {
+        {"qkv   3 x 1536x1536", 1536, 1536, 3},
+        {"o     1 x 1536x1536", 1536, 1536, 1},
+        {"gate  2 x 8960x1536", 8960, 1536, 2},
+        {"down  1 x 1536x8960", 1536, 8960, 1},
+    };
+    for (const Shape &s : shapes) {
+        const int nb = static_cast<int>(s.n_in / 256);
+        std::vector<std::vector<uint8_t>> w(s.n_mat);
+        std::vector<const void *> wp(s.n_mat);
+        std::vector<void *> op(s.n_mat);
+        std::vector<std::vector<float>> out(s.n_mat);
+        for (int m = 0; m < s.n_mat; m++) {
+            w[m].resize(static_cast<size_t>(s.n_out) * nb * 144);
+            fill_q4k(w[m], static_cast<int>(s.n_out) * nb);
+            wp[m] = w[m].data();
+            out[m].assign(static_cast<size_t>(rows) * s.n_out, 0.0f);
+            op[m] = out[m].data();
+        }
+        std::vector<float> X(static_cast<size_t>(rows) * s.n_in);
+        for (auto &v : X) v = dist(rng);
+        std::vector<i64> no(s.n_mat, s.n_out);
+        double best = 1e9;
+        for (int rep = 0; rep < 3; rep++) {
+            const double t0 = now_s();
+            be->gemm_group(op.data(), X.data(), wp.data(), DType::Q4_K,
+                           no.data(), s.n_in, s.n_mat, rows);
+            const double t1 = now_s();
+            best = std::min(best, t1 - t0);
+        }
+        const double flops = 2.0 * rows * s.n_out * s.n_in * s.n_mat;
+        std::printf("%s : %.2f ms  %.1f GMAC/s\n", s.name, best * 1e3,
+                    flops / best / 1e9);
+    }
+    delete be;
+    return 0;
+}
+
+static void fill_q4k(std::vector<uint8_t> &w, int nblocks) {
+    std::mt19937 rng(1234);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (int b = 0; b < nblocks; b++) {
+        uint8_t *p = w.data() + static_cast<size_t>(b) * 144;
+        // Valid f16 d/dmin (both small positives), then arbitrary but valid
+        // 6-bit packed scales and quants. The kernel must agree with
+        // dequant_row() on whatever these bytes mean.
+        p[0] = 0x00; p[1] = 0x22;   // ~1.5e-5
+        p[2] = 0x00; p[3] = 0x1E;   // ~1.2e-5
+        for (int i = 4; i < 144; i++)
+            p[i] = static_cast<uint8_t>(byte(rng));
+    }
+}
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (std::getenv("KRK_BENCH_GROUP")) return bench_group();
+    const int n_in = 1536;             // 1.5B hidden
+    const int nblocks = n_in / 256;
+    const int rows = 8;
+
+    std::vector<uint8_t> w(static_cast<size_t>(nblocks) * 144);
+    fill_q4k(w, nblocks);
+
+    std::mt19937 rng(99);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> xf(static_cast<size_t>(rows) * n_in);
+    for (auto &v : xf) v = dist(rng);
+
+    std::vector<int8_t> xq(static_cast<size_t>(rows) * n_in);
+    std::vector<float> dxk(static_cast<size_t>(rows) * nblocks);
+    std::vector<int16_t> bs(static_cast<size_t>(rows) * nblocks * 8);
+    for (int r = 0; r < rows; r++)
+        quantize_q8_row_k(xf.data() + static_cast<size_t>(r) * n_in, n_in,
+                          xq.data() + static_cast<size_t>(r) * n_in,
+                          dxk.data() + static_cast<size_t>(r) * nblocks,
+                          bs.data() + static_cast<size_t>(r) * nblocks * 8);
+
+    std::vector<float> got(static_cast<size_t>(rows) * 3, 0.0f);
+    dot_q4_K_q8_k_x8(w.data(), xq.data(), dxk.data(), bs.data(), n_in, n_in,
+                     nblocks, nblocks * 8, got.data() + 1, 3);
+
+    std::vector<float> wf(n_in);
+    dequant_row(DType::Q4_K, w.data(), wf.data(), n_in);
+    double worst = 0.0, worst_ref = 0.0;
+    for (int r = 0; r < rows; r++) {
+        double ref = 0.0;
+        for (int i = 0; i < n_in; i++) {
+            const int blk = i / 256;
+            ref += static_cast<double>(wf[i]) *
+                   (static_cast<double>(dxk[static_cast<size_t>(r) * nblocks + blk]) *
+                    static_cast<double>(xq[static_cast<size_t>(r) * n_in + i]));
+        }
+        const double g = got[r * 3 + 1];
+        const double rel = std::fabs(g - ref) / std::max(1e-30, std::fabs(ref));
+        if (rel > worst) worst = rel;
+        worst_ref = std::max(worst_ref, std::fabs(ref));
+        std::printf("  r%d ref=%.9g got=%.9g rel=%.3g\n", r, ref, g, rel);
+    }
+    std::printf("q4k_k correctness: worst relative %.3g (scales up to %.3g)\n",
+                worst, worst_ref);
+    if (worst > 2e-5) {
+        std::printf("FAIL: kernel does not reproduce the dequantized dot\n");
+        return 1;
+    }
+    if (std::getenv("KRK_STOP_EARLY")) return 0;
+
+    // ---- throughput: the 8960 x 1536 projection, 505 rows ----
+    const int n_out = 8960;
+    const int nrows = 505;
+    std::vector<uint8_t> W(static_cast<size_t>(n_out) * nblocks * 144);
+    fill_q4k(W, n_out * nblocks);
+
+    std::vector<float> X(static_cast<size_t>(nrows) * n_in);
+    for (auto &v : X) v = dist(rng);
+    std::vector<int8_t> XQ(static_cast<size_t>(nrows) * n_in);
+    const int nsub = n_in / 32;
+    std::vector<float> XD(static_cast<size_t>(nrows) * nsub);
+    std::vector<int32_t> XS(static_cast<size_t>(nrows) * nsub);
+    std::vector<int16_t> XB(static_cast<size_t>(nrows) * nblocks * 8);
+    std::vector<float> Y(static_cast<size_t>(nrows) * n_out);
+    const size_t row_bytes = static_cast<size_t>(nblocks) * 144;
+
+    double t0 = now_s();
+    for (int r = 0; r < nrows; r++)
+        quantize_q8_row_sx(X.data() + static_cast<size_t>(r) * n_in, n_in,
+                           XQ.data() + static_cast<size_t>(r) * n_in,
+                           XD.data() + static_cast<size_t>(r) * nsub,
+                           XS.data() + static_cast<size_t>(r) * nsub);
+    double t1 = now_s();
+    std::printf("quantize_q8_row_sx : %.1f ms\n", (t1 - t0) * 1e3);
+
+    std::vector<int8_t> XQK(static_cast<size_t>(nrows) * n_in);
+    std::vector<float> XDK(static_cast<size_t>(nrows) * nblocks);
+    t0 = now_s();
+    for (int r = 0; r < nrows; r++)
+        quantize_q8_row_k(X.data() + static_cast<size_t>(r) * n_in, n_in,
+                          XQK.data() + static_cast<size_t>(r) * n_in,
+                          XDK.data() + static_cast<size_t>(r) * nblocks,
+                          XB.data() + static_cast<size_t>(r) * nblocks * 8);
+    t1 = now_s();
+    std::printf("quantize_q8_row_k  : %.1f ms\n", (t1 - t0) * 1e3);
+
+    const double macs = 2.0 * nrows * n_out * n_in;
+
+    // old tier: x32, the current default
+    t0 = now_s();
+    for (int o = 0; o < n_out; o++) {
+        const uint8_t *wr = W.data() + o * row_bytes;
+        int r = 0;
+        for (; r + 32 <= nrows; r += 32)
+            dot_q4_K_q8_sx_x32(wr, XQ.data() + static_cast<size_t>(r) * n_in,
+                               XD.data() + static_cast<size_t>(r) * nsub,
+                               XS.data() + static_cast<size_t>(r) * nsub,
+                               n_in, n_in, nsub, nsub,
+                               Y.data() + static_cast<size_t>(r) * n_out + o,
+                               n_out);
+        for (; r + 8 <= nrows; r += 8)
+            dot_q4_K_q8_sx_x8(wr, XQ.data() + static_cast<size_t>(r) * n_in,
+                              XD.data() + static_cast<size_t>(r) * nsub,
+                              XS.data() + static_cast<size_t>(r) * nsub,
+                              n_in, n_in, nsub, nsub,
+                              Y.data() + static_cast<size_t>(r) * n_out + o,
+                              n_out);
+    }
+    t1 = now_s();
+    const double old_s = t1 - t0;
+    std::printf("x32 per-row epilogue: %.1f ms  %.1f GMAC/s\n", old_s * 1e3,
+                macs / old_s / 1e9);
+
+    // new tier
+    if (std::getenv("KRK_SKIP_NEW")) { std::printf("skip new\n"); return 0; }
+    t0 = now_s();
+    for (int o = 0; o < n_out; o++) {
+        const uint8_t *wr = W.data() + o * row_bytes;
+        int r = 0;
+        for (; r + 8 <= nrows; r += 8)
+            dot_q4_K_q8_k_x8(wr, XQK.data() + static_cast<size_t>(r) * n_in,
+                             XDK.data() + static_cast<size_t>(r) * nblocks,
+                             XB.data() + static_cast<size_t>(r) * nblocks * 8,
+                             n_in, n_in, nblocks, nblocks * 8,
+                             Y.data() + static_cast<size_t>(r) * n_out + o,
+                             n_out);
+    }
+    t1 = now_s();
+    const double new_s = t1 - t0;
+    std::printf("k  int16-folded x8  : %.1f ms  %.1f GMAC/s\n", new_s * 1e3,
+                macs / new_s / 1e9);
+
+    // all-core: disjoint column ranges, x16 tiles, the shape the grouped
+    // prefill actually issues. This is the scaling question the single-thread
+    // number cannot answer.
+    for (int nt : {6, 12}) {
+        std::vector<std::thread> th;
+        std::atomic<int> next{0};
+        const int nchunk = (n_out + 63) / 64;
+        t0 = now_s();
+        for (int t = 0; t < nt; t++)
+            th.emplace_back([&] {
+                for (;;) {
+                    const int c = next.fetch_add(1);
+                    if (c >= nchunk) break;
+                    const int o0 = c * 64, o1 = std::min(n_out, o0 + 64);
+                    for (int o = o0; o < o1; o++) {
+                        const uint8_t *wr = W.data() + o * row_bytes;
+                        int r = 0;
+                        for (; r + 16 <= nrows; r += 16)
+                            dot_q4_K_q8_k_x16(
+                                wr, XQK.data() + static_cast<size_t>(r) * n_in,
+                                XDK.data() + static_cast<size_t>(r) * nblocks,
+                                XB.data() + static_cast<size_t>(r) * nblocks * 8,
+                                n_in, n_in, nblocks, nblocks * 8,
+                                Y.data() + static_cast<size_t>(r) * n_out + o,
+                                n_out);
+                        for (; r + 8 <= nrows; r += 8)
+                            dot_q4_K_q8_k_x8(
+                                wr, XQK.data() + static_cast<size_t>(r) * n_in,
+                                XDK.data() + static_cast<size_t>(r) * nblocks,
+                                XB.data() + static_cast<size_t>(r) * nblocks * 8,
+                                n_in, n_in, nblocks, nblocks * 8,
+                                Y.data() + static_cast<size_t>(r) * n_out + o,
+                                n_out);
+                    }
+                }
+            });
+        for (auto &x : th) x.join();
+        t1 = now_s();
+        std::printf("k x16 %2d threads    : %.1f ms  %.1f GMAC/s\n", nt,
+                    (t1 - t0) * 1e3, macs / (t1 - t0) / 1e9);
+    }
+    std::printf("speedup: %.2fx (single thread)\n", old_s / new_s);
+    return 0;
+}

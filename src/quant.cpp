@@ -4225,6 +4225,212 @@ void quantize_q8_row(const f32 *x, i64 n, i8 *xq, f32 *dx) {
 #endif
 }
 
+// One scale for the whole 256-value super-block, the convention llama.cpp's
+// q8_K uses. It costs dynamic range inside the block, and in exchange the
+// weight side is allowed to fold its six-bit sub-block scales into int16:
+//     sum(w*x) = dx * ( d * sum(q*xi) - dmin * sum(m*bs) )
+// with both integer sums accumulated across all eight sub-blocks of the block
+// and only ONE f32 convert/multiply at the end. The per-32 variant cannot do
+// that because its dx changes per sub-block.
+void quantize_q8_row_k(const f32 *x, i64 n, i8 *xq, f32 *dx, i16 *bs) {
+#if defined(KRK_DOT_AVX2)
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256i lo32 = _mm256_set1_epi32(-127);
+    const __m256i hi32 = _mm256_set1_epi32(127);
+    for (i64 b = 0; b < n; b += 256) {
+        __m256 am = _mm256_setzero_ps();
+        for (i64 i = 0; i < 256; i += 8)
+            am = _mm256_max_ps(am, _mm256_andnot_ps(
+                                      sign, _mm256_loadu_ps(x + b + i)));
+        __m128 m = _mm_max_ps(_mm256_castps256_ps128(am),
+                              _mm256_extractf128_ps(am, 1));
+        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+        const f32 amax = _mm_cvtss_f32(m);
+        const f32 d = amax > 0.0f ? amax / 127.0f : 0.0f;
+        dx[b / 256] = d;
+        const __m256 inv = _mm256_set1_ps(d > 0.0f ? 1.0f / d : 0.0f);
+        for (i64 i = 0; i < 256; i += 8) {
+            __m256i q = _mm256_cvtps_epi32(
+                _mm256_mul_ps(_mm256_loadu_ps(x + b + i), inv));
+            q = _mm256_max_epi32(q, lo32);
+            q = _mm256_min_epi32(q, hi32);
+            const __m128i p16 = _mm_packs_epi32(
+                _mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
+            const __m128i p8 = _mm_packs_epi16(p16, p16);
+            _mm_storel_epi64(reinterpret_cast<__m128i *>(xq + b + i), p8);
+        }
+        for (i64 i = 0; i < 256; i += 32)
+            bs[(b + i) / 32] = static_cast<i16>(sum_i8_32(xq + b + i));
+    }
+#else
+    (void)x; (void)n; (void)xq; (void)dx; (void)bs;
+#endif
+}
+
+// Eight/sixteen/thirty-two activation rows against one weight row, q8_k
+// sidecar. This is the x8 loop nest with the f32 epilogue moved out of the
+// sub-block loop: vpmaddubsw forms the per-32 partial dots, vpmaddwd
+// multiplies them by the 6-bit weight scale in int16, and the eight results
+// are added as int32. Only the per-BLOCK d (f16) is left to apply, so it is
+// one convert+fma per block per row instead of eight convert+multiply pairs.
+// The dmin term is the same shape: vpmaddwd of the activation's per-32 sums
+// against the eight mins.
+//
+// ROWS is also the L3 lever: the weight block is read once per tile, so a
+// 16-row tile halves the matrix traffic of the 8-row one and a 32-row tile
+// quarters it. The accumulators spill at 16+, which is L1 traffic against L3
+// traffic saved.
+template <int ROWS>
+KRK_TARGET_ATTR("avx2,fma") static void dot_q4_K_q8_k_xR(
+    const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs, i64 n,
+    i64 rstride, i64 dstride, i64 bstride, f32 *out, i64 out_stride) {
+    static_assert(ROWS == 8 || ROWS == 16 || ROWS == 32, "xR tile");
+    const __m256i kLo = _mm256_set1_epi8(0x0F);
+    __m256 sum[ROWS];
+    f32 sub[ROWS];
+    for (int r = 0; r < ROWS; r++) {
+        sum[r] = _mm256_setzero_ps();
+        sub[r] = 0.0f;
+    }
+    for (i64 nb = 0; nb < n / 256; nb++, w += 144) {
+        const f32 d = fp16_to_fp32(static_cast<u16>(w[0] | (w[1] << 8)));
+        const f32 dmin = fp16_to_fp32(static_cast<u16>(w[2] | (w[3] << 8)));
+        const u8 *sc = w + 4;
+        const u8 *qs = w + 16;
+        __m256i ss[8];
+        u8 m8[8];
+        for (int s = 0; s < 8; s++) {
+            u8 a = 0, b = 0;
+            get_scale_min_k4(s, sc, &a, &b);
+            ss[s] = _mm256_set1_epi16(static_cast<short>(a));
+            m8[s] = b;
+        }
+        const __m128i mins = _mm256_castsi256_si128(
+            _mm256_cvtepu8_epi16(_mm_loadl_epi64(
+                reinterpret_cast<const __m128i *>(m8))));
+        __m256i qv[8];
+        for (int g = 0; g < 4; g++) {
+            const __m256i qb = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(qs + 32 * g));
+            qv[2 * g] = _mm256_and_si256(qb, kLo);
+            qv[2 * g + 1] = _mm256_and_si256(_mm256_srli_epi16(qb, 4), kLo);
+        }
+        for (int r = 0; r < ROWS; r++) {
+            const i8 *xr = xq + static_cast<i64>(r) * rstride + nb * 256;
+            __m256i a = _mm256_setzero_si256();
+            for (int s = 0; s < 8; s++) {
+                const __m256i xv = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(xr + 32 * s));
+                a = _mm256_add_epi32(
+                    a, _mm256_madd_epi16(
+                           _mm256_maddubs_epi16(qv[s], xv), ss[s]));
+            }
+            const f32 dxr = dx[static_cast<i64>(r) * dstride + nb];
+            sum[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a),
+                                     _mm256_set1_ps(d * dxr), sum[r]);
+            const __m128i bsv = _mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(
+                    bs + static_cast<i64>(r) * bstride + nb * 8));
+            __m128i mi = _mm_madd_epi16(bsv, mins);
+            mi = _mm_hadd_epi32(mi, mi);
+            mi = _mm_hadd_epi32(mi, mi);
+            sub[r] += dmin * dxr * static_cast<f32>(_mm_cvtsi128_si32(mi));
+        }
+    }
+    for (int r = 0; r < ROWS; r++) {
+        __m128 lo = _mm256_castps256_ps128(sum[r]);
+        __m128 hi = _mm256_extractf128_ps(sum[r], 1);
+        lo = _mm_add_ps(lo, hi);
+        lo = _mm_hadd_ps(lo, lo);
+        lo = _mm_hadd_ps(lo, lo);
+        out[static_cast<i64>(r) * out_stride] =
+            _mm_cvtss_f32(lo) - sub[r];
+    }
+}
+
+void dot_q4_K_q8_k_x8(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                      i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                      i64 out_stride) {
+    dot_q4_K_q8_k_xR<8>(w, xq, dx, bs, n, rstride, dstride, bstride, out,
+                        out_stride);
+}
+
+void dot_q4_K_q8_k_x16(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                       i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                       i64 out_stride) {
+    dot_q4_K_q8_k_xR<16>(w, xq, dx, bs, n, rstride, dstride, bstride, out,
+                         out_stride);
+}
+
+void dot_q4_K_q8_k_x32(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                       i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                       i64 out_stride) {
+    dot_q4_K_q8_k_xR<32>(w, xq, dx, bs, n, rstride, dstride, bstride, out,
+                         out_stride);
+}
+// The prefill tail. Same arithmetic as the x8 kernel, one row.
+f32 dot_q4_K_q8_k_1(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                    i64 n) {
+#if defined(KRK_DOT_AVX2)
+    const __m256i kLo = _mm256_set1_epi8(0x0F);
+    __m256 sum = _mm256_setzero_ps();
+    f32 sub = 0.0f;
+    for (i64 nb = 0; nb < n / 256; nb++, w += 144) {
+        const f32 d = fp16_to_fp32(static_cast<u16>(w[0] | (w[1] << 8)));
+        const f32 dmin = fp16_to_fp32(static_cast<u16>(w[2] | (w[3] << 8)));
+        const u8 *sc = w + 4;
+        const u8 *qs = w + 16;
+        __m256i ss[8];
+        u8 m8[8];
+        for (int s = 0; s < 8; s++) {
+            u8 a = 0, b = 0;
+            get_scale_min_k4(s, sc, &a, &b);
+            ss[s] = _mm256_set1_epi16(static_cast<short>(a));
+            m8[s] = b;
+        }
+        const __m128i mins = _mm256_castsi256_si128(
+            _mm256_cvtepu8_epi16(_mm_loadl_epi64(
+                reinterpret_cast<const __m128i *>(m8))));
+        __m256i acc = _mm256_setzero_si256();
+        for (int g = 0; g < 4; g++) {
+            const __m256i qb = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(qs + 32 * g));
+            const __m256i q0 = _mm256_and_si256(qb, kLo);
+            const __m256i q1 = _mm256_and_si256(_mm256_srli_epi16(qb, 4), kLo);
+            const __m256i x0 = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(xq + nb * 256 + 64 * g));
+            const __m256i x1 = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(xq + nb * 256 + 64 * g + 32));
+            acc = _mm256_add_epi32(
+                acc, _mm256_madd_epi16(_mm256_maddubs_epi16(q0, x0),
+                                       ss[2 * g]));
+            acc = _mm256_add_epi32(
+                acc, _mm256_madd_epi16(_mm256_maddubs_epi16(q1, x1),
+                                       ss[2 * g + 1]));
+        }
+        const f32 dxr = dx[nb];
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc),
+                              _mm256_set1_ps(d * dxr), sum);
+        __m128i mi = _mm_madd_epi16(
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(bs + nb * 8)),
+            mins);
+        mi = _mm_hadd_epi32(mi, mi);
+        mi = _mm_hadd_epi32(mi, mi);
+        sub += dmin * dxr * static_cast<f32>(_mm_cvtsi128_si32(mi));
+    }
+    __m128 lo = _mm256_castps256_ps128(sum);
+    __m128 hi = _mm256_extractf128_ps(sum, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    return _mm_cvtss_f32(lo) - sub;
+#else
+    (void)w; (void)xq; (void)dx; (void)bs; (void)n;
+    return 0.0f;
+#endif
+}
+
 void quantize_q8_row_risk(const f32 *x, i64 n, i8 *xq, f32 *dx,
                           f32 *relative_residual, i64 *discarded,
                           i32 *sx, i32 *sq4) {
