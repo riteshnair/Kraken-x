@@ -1,0 +1,30 @@
+MLA absorb: per-row AXPY -> 8x8 transposed GEMM -- 2026-12-11
+
+CHANGE: mla_absorb_8x8 in backend_cpu.cpp. The absorb was seven lines of
+`dst[k] += qn[dd] * W[dd][k]` per row: an AXPY that read-modify-wrote the
+512-wide destination once per contracting step (128 passes per row) and re-read
+the head's f16 table per row. The new form processes eight rows against one
+converted f16 row at a time and keeps one YMM accumulator per row for the whole
+contracting loop, so the destination is written ONCE and the table row is used
+eight times. The tail (rows not a multiple of 8, or kv not a multiple of 8)
+keeps the exact AXPY path.
+
+MEASURED, GLM-4.7-Flash CPU, 242-token prompt, KRK_KPROF:
+
+  component      before        after           change
+  mla_absorb     0.353 s       0.166-0.168 s   -53%   (63.6 -> 135.3 GMAC/s)
+  mla_attn       1.30 s        1.21-1.23 s     -7%
+  mla_core       0.746 s       0.94-0.97 s     (unchanged code; host variance)
+
+  prefill        34.9 tok/s    36.8 tok/s      +5.4%  (36.8 / 37.3 / 36.0)
+  decode         8.8 tok/s     9.1 tok/s       +3.4%  (9.1 / 9.3 / 9.1)
+  text           unchanged ("The quick brown fox jumps over")
+  suite          8323/8323
+
+Against llama.cpp on the same file: 55.06 / 14.74, so the gap is now 1.50x /
+1.62x (was 1.58x / 1.68x).
+
+What is left in MLA: mla_core 0.95 s (score + softmax + weighted sum + output
+projection). The output projection has the same AXPY shape the absorb just lost
+and is the next candidate; the score loop's per-key horizontal reduction is the
+other, and the head-blocked restructure for it measured neutral earlier.

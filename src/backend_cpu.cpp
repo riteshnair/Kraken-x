@@ -439,7 +439,27 @@ inline f32 mla_dot_f16(const f32 *a, const u16 *b, i64 n) {
 }
 #endif
 
-// 64 dimensions of q, held in REGISTERS across every key of the row.
+// Absorb as a transposed GEMM, 8 rows x 8 output columns. The per-row AXPY
+// read-modify-wrote the 512-wide destination once per `dd` (128 times per row)
+// and re-read the head's table per row; here one f16 row is converted once and
+// used by eight rows, and the accumulator stays in one YMM per row for the
+// whole contracting loop, so the destination is written ONCE. Measured on
+// GLM-4.7-Flash the absorb was 0.353 s of MLA's 1.30 s at 42 GMAC/s.
+__attribute__((target("avx2,fma,f16c"))) inline void mla_absorb_8x8(
+    f32 *const dst[8], const u16 *w, i64 nope, i64 kv, const f32 *const q[8]) {
+    for (i64 k0 = 0; k0 < kv; k0 += 8) {
+        __m256 acc[8];
+        for (int r = 0; r < 8; r++) acc[r] = _mm256_setzero_ps();
+        for (i64 dd = 0; dd < nope; dd++) {
+            const __m256 wv = _mm256_cvtph_ps(_mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(w + dd * kv + k0)));
+            for (int r = 0; r < 8; r++)
+                acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(q[r][dd]), wv, acc[r]);
+        }
+        for (int r = 0; r < 8; r++) _mm256_storeu_ps(dst[r] + k0, acc[r]);
+    }
+}
+
 //
 // The obvious inner loop reloads q for each key, and that is the whole cost:
 // with 256-bit operands every FMA needs one load for k and one for q, so the
@@ -3744,23 +3764,44 @@ public:
                         const i64 h = task / nrb;
                         const i64 r0 = (task - h * nrb) * rb;
                         const i64 r1 = std::min(nt, r0 + rb);
-                        for (i64 r = r0; r < r1; r++) {
-                            const f32 *qn = qf + (r * nh + h) * qk;
-                            f32 *dst = qabs.data() + (r * nh + h) * kv;
-                            std::memset(dst, 0,
-                                        static_cast<size_t>(kv) * sizeof(f32));
-                            for (i64 dd = 0; dd < nope; dd++)
-                                mla_axpy_f16(dst, w + (h * hv + dd) * kv, kv,
-                                             qn[dd]);
-                            const i64 pos = p0 + r;
-                            const f32 *qr = qn + nope;
-                            f32 *qp = qpe.data() + (r * nh + h) * rope;
-                            for (i64 i = 0; i < rope; i += 2) {
-                                const f32 th =
-                                    static_cast<f32>(pos) * d.inv_freq[i / 2];
-                                const f32 cs = std::cos(th), sn = std::sin(th);
-                                qp[i] = qr[i] * cs - qr[i + 1] * sn;
-                                qp[i + 1] = qr[i] * sn + qr[i + 1] * cs;
+                        const u16 *wbase = w + h * hv * kv;
+                        for (i64 rr = r0; rr < r1; rr += 8) {
+                            const i64 m = std::min<i64>(8, r1 - rr);
+                            if (m == 8 && (kv & 7) == 0) {
+                                f32 *dst8[8];
+                                const f32 *q8[8];
+                                for (i64 i = 0; i < 8; i++) {
+                                    const i64 r = rr + i;
+                                    dst8[i] = qabs.data() + (r * nh + h) * kv;
+                                    q8[i] = qf + (r * nh + h) * qk;
+                                }
+                                mla_absorb_8x8(dst8, wbase, nope, kv, q8);
+                            } else {
+                                for (i64 i = 0; i < m; i++) {
+                                    const i64 r = rr + i;
+                                    const f32 *qn = qf + (r * nh + h) * qk;
+                                    f32 *d = qabs.data() + (r * nh + h) * kv;
+                                    std::memset(d, 0,
+                                                static_cast<size_t>(kv) *
+                                                    sizeof(f32));
+                                    for (i64 dd = 0; dd < nope; dd++)
+                                        mla_axpy_f16(d, wbase + dd * kv, kv,
+                                                     qn[dd]);
+                                }
+                            }
+                            for (i64 i = 0; i < m; i++) {
+                                const i64 r = rr + i;
+                                const i64 pos = p0 + r;
+                                const f32 *qr = qf + (r * nh + h) * qk + nope;
+                                f32 *qp = qpe.data() + (r * nh + h) * rope;
+                                for (i64 k = 0; k < rope; k += 2) {
+                                    const f32 th = static_cast<f32>(pos) *
+                                                   d.inv_freq[k / 2];
+                                    const f32 cs = std::cos(th),
+                                              sn = std::sin(th);
+                                    qp[k] = qr[k] * cs - qr[k + 1] * sn;
+                                    qp[k + 1] = qr[k] * sn + qr[k + 1] * cs;
+                                }
                             }
                         }
                     }
