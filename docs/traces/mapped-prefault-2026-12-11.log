@@ -1,0 +1,37 @@
+Prefaulting the mapping: fault hypothesis refuted -- measured 2026-12-11
+
+File    E:\GLM-4.7-Flash-Q4_K_M.gguf, --cpu, 242-token prompt, --max-tokens 8
+Baselines: pool 34.9 prefill / 8.8 decode, rN 580.3 us/op
+           mapped, no prefault 27.2-27.5 / 8.0-8.2, rN 1107.4
+
+The touch phase was made to run under the mapping policy by enabling both
+switches (KRK_EXPERT_MAPPED=1 for the descriptors, KRK_EXPERT_WARM_MAP=1 so
+warm_as_mapping() is true) and asking for --expert-warmup 1. It ran:
+
+  expert warmup: ... MAPPING (page cache: 15993 MiB read in 1220 ms = 13.1 GB/s)
+  load 2072 ms (against ~850 ms without the warmup)
+
+Every routed byte was resident before the first token. Result:
+
+  arm                              prefill   decode   rN us/op   rN GMAC/s
+  pool (default)                    34.9      8.8      580.3      252.8
+  mapped, no prefault               27.2-27.5  8.0-8.2 1107.4      131.9
+  mapped, fully prefaulted          26.3      8.4      1333.1      109.6
+
+Prefaulting made it WORSE, not better. The page-fault explanation for the
+mapping's 1.91x read penalty is refuted: with all 15.6 GiB resident the slice
+read still costs 1333 us against 580 us from a pool cell.
+
+The mechanism is cache level, not faults. A pool cell is written by the copy
+immediately before the GEMM, so the 5.3 MiB expert is still in L3 when the
+GEMM reads it. The 16 GiB mapping cannot be in L3 once the pass is longer than
+the 32 MiB cache, so the mapped GEMM reads DRAM.
+
+Consequence: the pool's copy is not waste -- it is the L3 prefetch that makes
+the 15-row GEMM fast. The fused single-pass path cannot win on this box, and
+the pool is final for the expert path. The remaining lever is the GEMM itself:
+580.3 us/op at 252.8 GMAC/s, 15% of the 1634 int8 roofline, with the weight
+already in L3 (1.77 MiB / 580 us = 3.0 GB/s of L3 traffic, far under its
+bandwidth), so the limit is the kernel's arithmetic at 15 rows, not storage.
+
+Suite unchanged (no source change): 8323/8323 at b4bebea.

@@ -621,3 +621,20 @@ explanation for the mapping's 1.91x read cost remains untested. No fused
 variant tried removes the second pass and keeps the pool's read rate; the pool
 is the best expert path measured. Trace:
 docs/traces/fused-expert-path-2026-12-11.log.
+
+### Prefaulting the mapping: the fault hypothesis is refuted, and the pool is final
+
+The touch phase was made to run under the mapping policy (KRK_EXPERT_MAPPED=1 +
+KRK_EXPERT_WARM_MAP=1 + --expert-warmup 1). It read the whole routed set:
+"page cache: 15993 MiB read in 1220 ms = 13.1 GB/s", load 2072 ms. With every
+page resident the mapped GEMM got **slower**: prefill 26.3, rN 1333.1 us/op,
+against 1107.4 without prefault and **580.3 for the pool** (34.9 prefill / 8.8
+decode). So faults are not the mapping's 1.91x penalty.
+
+The mechanism is L3. A pool cell is written immediately before the GEMM, so the
+5.3 MiB expert is in L3 when the GEMM reads it; the 16 GiB mapping is not, so
+the mapped GEMM reads DRAM. The pool's copy is the L3 prefetch, not waste. The
+fused single-pass path cannot win on this box, and the remaining lever is the
+15-row GEMM at 252.8 GMAC/s (15% of the int8 roofline) with the weight already
+in L3 (3.0 GB/s of L3 traffic), i.e. kernel arithmetic, not storage. Trace:
+docs/traces/mapped-prefault-2026-12-11.log.
