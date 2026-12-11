@@ -1,0 +1,33 @@
+KV quants: int8 is now the coherent CPU default, and the packed formats are measured -- 2026-12-11
+
+TURBO3/ROT4 ARE AT THEIR PRECISION LIMIT, NOT AT A SEED BUG. The engine's probe
+(max-relative round-trip error) on the same rows:
+
+  turbo3  0.067 - 0.168
+  rot4    0.048 - 0.211        <- 4-bit is not better
+
+A 4-bit cache being WORSE than 3-bit rules out a rotation/seed defect: both are
+at the error a 3-4-bit key cache has on this model, and qwen2-1.5B's top-2 gap
+(" the" 14.59 against " Paris" 13.92) is inside that noise. Target ~4% needs an
+8-bit cache, which the CPU already has and which is coherent.
+
+DEFAULT (src/engine.cpp): the fallback no longer picks f16 unconditionally; it
+picks the best COHERENT layout the backend has, which on CPU is INT8. Measured
+on smolcode at ctx 512: **8 MiB against f16's 28 MiB** (the CPU stores f32 for
+the logical F16 layout, so f16 is not the small one here). The user's constraint
+-- no RAM bloat, keep context memory -- is met with a working quant.
+
+COHERENCE, --cpu, "The capital of France is":
+  smolcode  "Paris. Paris is the largest city in France and the second-largest"
+  caden     "Paris. Enclose your questions in a single, accurate, and specific"
+  camne     coherent English in its fine-tune's answer format
+  GLM-4.7   "Paris. The capital of the United Kingdom is London. The capital of"
+
+COST (honest): int8 is coherent but slower than f16's cache on this backend.
+  1.5B --cpu-wide 505-token prompt: int8 135.1/137.3/136.8 prefill (median
+  136.8), 23.1/23.4/23.8 decode (median 23.4), against f16's 192/25.5. That
+  1.4x prefill cost is the next optimisation (the per-key dequant in attention),
+  not a reason to go back to an incoherent cache or to f32-sized rows.
+
+Suite: 8322/8322 with the int8 default (kraken-server rebuilt so the byte tests
+compare against a binary with the same default).

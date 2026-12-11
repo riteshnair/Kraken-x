@@ -2529,15 +2529,24 @@ bool Engine::init(Backend *be, const EngineConfig &cfg, std::string *err) {
                                       : "this model's head width is not a power of two, "
                                         "which the rotated formats do not support yet";
             if (cfg_.kv_quant_explicit) {
-                *err = format("kv-quant %s: %s; run it with --kv-quant f16",
+                *err = format("kv-quant %s: %s; run it with --kv-quant int8",
                               qname, why);
                 return false;
             }
-            KRK_WARN("kv-quant %s is the default but %s -- falling back to f16 "
-                     "for this model (pass --kv-quant f16 to make that explicit)",
-                     qname, why);
-            cfg_.kv_quant = 0;
-            kvq = KvQuant::F16;
+            // Fall back to the best COHERENT layout, not to f16 unconditionally.
+            // int8 is measured coherent on the files turbo3 destroys ("Paris.
+            // Paris is the largest city in France...") and costs 1.125 bytes
+            // per value against the 4 the CPU uses for the logical F16 layout:
+            // 8 MiB against 28 MiB at ctx 512, so the RAM saving and the
+            // context capacity survive the fallback.
+            const KvQuant fb = be_->kv_quant_supported(KvQuant::Int8)
+                                   ? KvQuant::Int8
+                                   : KvQuant::F16;
+            KRK_WARN("kv-quant %s is the default but %s -- falling back to %s "
+                     "for this model",
+                     qname, why, fb == KvQuant::Int8 ? "int8" : "f16");
+            cfg_.kv_quant = fb == KvQuant::Int8 ? 1 : 0;
+            kvq = fb;
         }
     }
     size_t kv_load_bytes = 0; // both planes, for the load report below
