@@ -1,0 +1,7 @@
+Repack hot-path cleanup, 1.5B Q4_K_M 505-token prompt
+--cpu-wide:  231.0 226.0 227.2 227.8 228.6 (median 227.8)
+--cpu:       226.9 219.7 224.1 (median 224.1)
+prefill hash unchanged: 1aeb9c7445acbd35 / 02fa58cdb94f4c71
+suite 8323/8323
+isolated q4_Kx8 gate: 891.6 GFLOP/s; single gemm(): 904.3
+llama.cpp CPU: pp512 277.32, tg32 33.47

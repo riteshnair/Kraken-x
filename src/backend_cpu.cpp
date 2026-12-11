@@ -964,6 +964,10 @@ public:
     };
     mutable std::mutex rp_mu_;
     std::unordered_map<const void *, Q4KRepack> rp_;
+    // Reused x4 activation scratch. A plain member, not thread_local: the
+    // build runs inside par_for, so a thread_local would resolve to each
+    // worker's own (empty) vector.
+    std::vector<u8> a4_scratch_;
 
     const u8 *repacked_q4k(const void *w, i64 n_in, i64 n_out) {
         std::lock_guard<std::mutex> g(rp_mu_);
@@ -987,13 +991,30 @@ public:
         if (!on || npu_ || rows <= 0 || n_out < 8 || n_in <= 0 ||
             (n_in % 256) != 0)
             return false;
-        const u8 *rw = repacked_q4k(w, n_in, n_out);
+        // The matrix is the same for every call in a layer, so the last lookup
+        // is cached per thread and the map's mutex is only taken on a miss.
+        struct LastRp {
+            const void *w;
+            i64 n_in, n_out;
+            const u8 *p;
+        };
+        static thread_local LastRp last{nullptr, 0, 0, nullptr};
+        const u8 *rw;
+        if (last.w == w && last.n_in == n_in && last.n_out == n_out && last.p) {
+            rw = last.p;
+        } else {
+            rw = repacked_q4k(w, n_in, n_out);
+            last = {w, n_in, n_out, rw};
+        }
         const i64 nb = n_in / 256;
         // Four-row activation groups. A row is bit-identical in the 16-row main
         // path and the 4-row tail path (the oracle gate checks it), so a 1-row
-        // decode costs four padded rows, not sixteen.
+        // decode costs four padded rows, not sixteen. The x4 buffer is reused
+        // across calls; allocating 3.5 MB per GEMM paged it in every time.
         const i64 g4 = (rows + 3) / 4;
-        std::vector<u8> a4(static_cast<size_t>(g4) * nb * 1168);
+        const size_t a4_need = static_cast<size_t>(g4) * nb * 1168;
+        if (a4_scratch_.size() < a4_need) a4_scratch_.resize(a4_need);
+        u8 *a4 = a4_scratch_.data();
         const f32 *xf = static_cast<const f32 *>(x);
         // Four consecutive rows are already contiguous in the activation, and
         // the x4 quantizer takes exactly that shape, so the full groups are
@@ -1007,7 +1028,7 @@ public:
                         const i64 r = g * 4;
                         if (r + 4 <= rows) {
                             quantize_q8_Kx4(xf + r * n_in, n_in,
-                                            a4.data() + g * nb * 1168);
+                                            a4 + g * nb * 1168);
                             continue;
                         }
                         tmp.resize(static_cast<size_t>(4 * n_in));
@@ -1023,7 +1044,7 @@ public:
                                                 sizeof(f32));
                         }
                         quantize_q8_Kx4(tmp.data(), n_in,
-                                        a4.data() + g * nb * 1168);
+                                        a4 + g * nb * 1168);
                     }
                 });
         f32 *of = static_cast<f32 *>(out);
@@ -1047,7 +1068,7 @@ public:
                                 const u8 *wbase) {
                     gemm_q4_Kx8_q8_Kx4(
                         static_cast<int>(n_in), dst, static_cast<size_t>(dst_bs),
-                        wbase, a4.data() + (r / 4) * nb * 1168,
+                        wbase, a4 + (r / 4) * nb * 1168,
                         static_cast<int>(nr), static_cast<int>(cols));
                 };
                 for (i64 r = 0; r < r16; r += 16) {

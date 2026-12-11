@@ -426,3 +426,22 @@ The full 4-row groups are contiguous, so they are now quantized in place and
 only the `rows % 4` tail uses the padded scratch (hash unchanged). The remaining
 in-model gap to the isolated kernel is ~10%, and the run is still 1.23x behind
 llama; the target is not met.
+
+### Repack hot path: no per-call allocation or mutex
+
+Every repack GEMM allocated a 3.5 MB x4 activation buffer and took the
+repack map's mutex. The buffer is backend-owned and reused (resized only when
+the row count grows), and the last `(w, shape) -> pointer` is cached per
+thread, so the mutex is taken only on a miss. The scratch cannot be
+thread_local: the x4 build runs inside `par_for`, where a thread_local resolves
+to each worker's own empty vector -- that version crashed on the smoke run and
+was replaced with a plain member.
+
+| arm, 1.5B/505, medians | before | after |
+|---|---:|---:|
+| `--cpu` exact | 221.7 | **224.1** |
+| `--cpu-wide` | 226.2 | **227.8** (227.2-228.6) |
+
+Prefill hash unchanged (`1aeb9c7445acbd35`), suite 8,323/8,323. Against
+llama's 277.32 that is **1.22x behind**; the isolated q4_Kx8 gate remains
+891.6 GFLOP/s and a single `gemm()` 904.3, so the in-model gap is now ~8%.
