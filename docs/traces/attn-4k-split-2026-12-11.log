@@ -1,0 +1,30 @@
+4k int8: attention is 78% of the run -- measured 2026-12-11
+
+smolcode --cpu-wide, 4041-token prompt, ctx 4096, int8 KV, KRK_KPROF:
+
+  prefill 4041 tok in 70048.6 ms = 57.7 tok/s
+  attention          280 ops  55088.3 ms  78.4%   14.4 GMAC/s (1.6% of peak)
+  gemm_q4k_i8_rN    1344 ops  10589.1 ms  15.1%  424.4 GMAC/s
+  gemm_q6k_rN        224 ops   3453.9 ms   4.9%  231.9 GMAC/s
+  everything else                          <2%
+
+So the expert/GEMM path at 4k is already healthy (424 GMAC/s) and the tiny
+model is ATTENTION bound. The per-key int8->f32 form is 0.5 instructions per
+MAC (cvtepi8 + cvtepi32 + cvtps + fma per 8 values), against f16's 0.25, which
+is exactly the 108.4 vs 57.8 tok/s measured at this size.
+
+WHERE THE NO-DEQUANT WIN IS
+
+The cache is int8, and 12 query heads share 2 kv heads: the same cached row is
+loaded and converted SIX times, once per query head. The loop is (row, head)
+outer with keys inner, so that redundancy is structural. Reordering to
+(row, kv-head) with the six query heads inner does the conversion once and
+reuses it six times -- a 6x cut of the dominant cost with NO dequantised copy
+of the cache and no format change.
+
+That is the next change: a head-blocked int8 score loop (and the matching
+weighted-sum pass, which re-reads the same rows), with the existing softmax
+per head and the same output layout. The measured gate is the 4k arm
+(57.8 int8 / 108.4 f16) and the 505-token arm (167.4), suite 8322/8322.
+
+Suite unchanged (profile only): 8322/8322 at 21d8b64.
