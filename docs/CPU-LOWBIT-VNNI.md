@@ -590,3 +590,21 @@ After: GLM **34.9 prefill / 8.8 decode** (from 27.9 / 7.0, +18% / +26%);
 1.5B 216 / 25.6 (unchanged). Against llama 55.06/14.74 the GLM gap is 1.58x /
 1.68x, down from 2.2x / 2.1x. Suite 8323/8323. Trace:
 docs/traces/moe-pool-width-2026-12-11.log.
+
+### GLM 4.7: the supplied file is the MLA (glm-dsa) graph, and it is validated
+
+llama.cpp 8190 splits the GLM 4.7 family into two loaders: `glm4moe` (GQA:
+`attn_q` with `n_embd_head_k * n_head`, `ffn_exp_probs_b`, shared expert)
+and `glm-dsa` (MLA: `q_lora_rank`/`kv_lora_rank`, `attn_q_a_norm`,
+`attn_kv_a_mqa`). The supplied `GLM-4.7-Flash-Q4_K_M` carries, in the file:
+
+    blk.0.attn_kv_a_mqa.weight   Q4_K 576x2048   q_lora_rank=768 kv_lora_rank=512
+    blk.0.attn_q_a.weight        Q4_K 768x2048
+    blk.0.attn_q_a_norm.weight   F32 768
+    blk.1.ffn_gate_exps.weight   Q4_K 64x1536x2048
+
+i.e. the MLA graph, exported with `general.architecture=deepseek2`. It runs:
+34.9 prefill / 8.8 decode on CPU (242-token prompt), coherent text,
+suite 8323/8323. So the GLM 4.7 model is validated through the lite MLA path;
+the GQA `glm4moe` export is a different graph that this file does not
+exercise. Recorded in the support matrix.

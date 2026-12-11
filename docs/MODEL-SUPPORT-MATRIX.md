@@ -45,7 +45,7 @@ not independently verified on a named real checkpoint.
 | `qwen2moe`, `qwen3moe`, `olmoe` | Routed and shared expert execution | Real-model reference comparison remains necessary for each family |
 | `gpt2`, `gptneox`, `gptj`, `phi2`, `phi3`, `minicpm`, `minicpm3` | Dense pre-norm and fused-projection variants | Learned-position and ALiBi configurations have batching restrictions |
 | `mpt`, `bloom`, `falcon` | ALiBi or parallel-branch variants | ALiBi configurations have batching restrictions |
-| `chatglm`, `glm4`, `glm4moe` | ChatGLM and GLM dense or MoE graphs | File schema decides the runnable graph |
+| `chatglm`, `glm4`, `glm4moe`, `glm-dsa` | ChatGLM and GLM dense or MoE graphs; GLM 4.7 is exported with the `deepseek2` MLA schema (`attn_q_a`/`attn_kv_a_mqa`, q_lora 768, kv_lora 512) and runs through the lite MLA path | File schema decides the runnable graph. The supplied GLM-4.7-Flash validates the MLA (`glm-dsa`) graph: 34.9 prefill / 8.8 decode on CPU at the 242-token prompt, coherent text, suite 8323/8323. The GQA `glm4moe` export (llama.cpp's loader wants `attn_q` + `ffn_exp_probs_b`) is a different graph and needs its own file |
 | `phi3moe`, `phimoe`, `mellum` | Phi and Mellum MoE graphs | Norm bias and router semantics are covered by fixtures, not a universal quality claim |
 | `bitnet-b1.58` | Low-bit dense inference | Accepted weight formats and optimized kernels vary by backend |
 | `qwen35`, `qwen35moe` | Gated DeltaNet recurrent and recurrent-MoE hybrids | Recurrent state excludes the general batch path |
