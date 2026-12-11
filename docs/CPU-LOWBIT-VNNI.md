@@ -507,3 +507,21 @@ window touches ~70% of the routed set (2138 experts, ~11.3 GiB). Active+20% is a
 per-token property, not a per-window one; 16 GiB is the size that converges, and
 the copy it makes from the mapping is the next thing to remove. Trace:
 docs/traces/expert-repack-pool-2026-12-11.log.
+
+### DeepSeek 2 validated; the expert copy measured and ruled out as the gap
+
+DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M (the real `deepseek2` model, 27 layers)
+runs on CPU at **27.8 tok/s prefill / 7.4 decode**, MLA 11.2% of the run -- the
+same `mla_attention` the GLM A/B fixed.
+
+`weights_in_place()` is true on the CPU backend, so the expert pool's second
+copy can be removed: `ExpertCache::set_mapped_ok` plus a descriptor cache that
+points at the GGUF mapping (`KRK_EXPERT_MAPPED=1`). Measured on GLM-4.7-Flash:
+private RAM **20474 -> 9935 MiB**, in-place 3346/3346, COLD 0 -- and prefill
+25.2 -> 25.3 (neutral), decode 7.0 -> 6.2 (worse). The copy is cancelled by
+slower reads from the 16 GiB mapping: 5.3 GB/s per 1.77 MiB slice against 9.2
+from recycled pool cells (4 KiB pages; the pool keeps its TLB entries). The
+copy was **not** the bottleneck. Shipped opt-in for the memory trade; the pool
+stays the default. llama reads the mapping too and its GEMV is still ~2.8x
+faster, so the rN/r1 read rate is the remaining target. Trace:
+docs/traces/ds2-and-mapped-experts-2026-12-11.log.

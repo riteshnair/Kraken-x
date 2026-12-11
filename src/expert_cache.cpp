@@ -1613,6 +1613,47 @@ const ResidentExpert *ExpertCache::acquire(const ExpertSource &src, i32 layer,
     if (expert < 0 || expert >= src.n_expert) return nullptr;
     ++total_acquires_;
 
+    // ---- the mapping IS the weights --------------------------------------
+    // On a backend that reads weights in place (CpuBackend: the host IS the
+    // compute device) a pool cell is a SECOND full copy of the routed set,
+    // charged as one memcpy per expert per run. The descriptor is built once
+    // per (layer, expert) straight at the mapping and never evicted: the OS
+    // page cache is the tier and it manages itself. Measured on
+    // GLM-4.7-Flash CPU (15.99 GiB routed set): the first prefill copied
+    // 10.6 GiB before doing any arithmetic. KRK_EXPERT_MAPPED=0 keeps the pool.
+    if (mapped_ok_ && be_->weights_in_place()) {
+        const u64 key = slot_key(layer, expert);
+        auto mit = mapped_.find(key);
+        if (mit == mapped_.end()) {
+            ResidentExpert re;
+            const GgufTensor *srcs[3] = {src.gate, src.up, src.down};
+            QuantTensor *dsts[3] = {&re.gate, &re.up, &re.down};
+            bool ok = true;
+            for (int i = 0; i < 3 && ok; i++) {
+                const GgufTensor *t = srcs[i];
+                if (!t) continue;
+                const void *p = t->plane(expert);
+                if (!p) {
+                    ok = false;
+                    break;
+                }
+                dsts[i]->data = const_cast<void *>(p);
+                dsts[i]->type = t->type;
+                dsts[i]->n_in = static_cast<i64>(t->ne[0]);
+                dsts[i]->n_out = t->n_dims >= 2 ? static_cast<i64>(t->ne[1]) : 1;
+                dsts[i]->gs = src.scale_of(t, expert);
+            }
+            if (ok) mit = mapped_.emplace(key, re).first;
+        }
+        if (mit != mapped_.end()) {
+            ++inplace_hits_;
+            xtrace(layer, expert, 1);
+            note_acquire();
+            return &mit->second;
+        }
+        // A source with no mapping plane falls through to the copied path.
+    }
+
     // A single expert is the minimum residency: a budget below that still works,
     // it just reloads on every step.
     const size_t gate_b = src.per_expert(src.gate);

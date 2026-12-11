@@ -525,8 +525,15 @@ public:
     // count when the caller supplied one (slot_budget), otherwise the byte
     // budget divided by the expert footprint of the layer being acquired, which
     // is an estimate for a corpus whose layers differ in size.
-    size_t capacity_slots() const { return capacity_; }
+    size_t capacity_slots() const { return mapped_ok_ ? (static_cast<size_t>(1) << 20) : capacity_; }
     size_t slot_budget() const { return slot_budget_; }
+
+    // The expert descriptor the cache hands out when the backend reads weights
+    // in place (CpuBackend: the host is the compute device). Off by default so
+    // the copy-based paths -- and the tests that exercise them -- are unchanged;
+    // the engine turns it on for a CPU MoE run.
+    void set_mapped_ok(bool v) { mapped_ok_ = v; }
+    bool mapped_ok() const { return mapped_ok_; }
     size_t vram_budget() const { return budget_; }
     // Lower the device budget once the KV cache and the engine's own workspaces
     // exist. The loader decides this number BEFORE those allocations, so on a
@@ -917,6 +924,11 @@ private:
     bool have_free_bytes_ = false;
     size_t capacity_ = 0;
     size_t slot_budget_ = 0; // exact slot ceiling, 0 = derive from the bytes
+    // Read the experts from the weight mapping in place (no pool cell). Set by
+    // the engine on a CPU MoE run; the descriptors live for the run because the
+    // page cache is the tier, so nothing here is evicted.
+    bool mapped_ok_ = false;
+    std::unordered_map<u64, ResidentExpert> mapped_;
     size_t vram_slots_ = 0;
     // Device allocations the pool refused on a full card, and the evictions
     // that answered them. Both are per-run evidence: refusals without

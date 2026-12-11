@@ -1,0 +1,53 @@
+DeepSeek 2 validation + the CPU expert copy removed -- measured 2026-12-11
+
+1. DEEPSEEK-CODER-V2-LITE (the real deepseek2 model)
+
+  File    C:\models\DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf
+  Schema  deepseek2: 27 layers, embd 2048, 16/16 heads, hd 192, ff 10944
+  Binary  build-hip/kraken.exe --cpu, 242-word prompt (481 tokens for this
+          tokenizer), --max-tokens 8, --ctx 512 --chunk 256
+  Result  prefill 481 tok in 17276.6 ms = 27.8 tok/s
+          decode    8 tok in   940.0 ms over 7 steps = 7.4 tok/s
+          text: "The  quick  brown  fox" (raw completion, no refusal)
+
+  Component rows:
+    gemm_q4k_i8_rN  5822 ops  3607.1 ms  27.9%  218.5 GMAC/s
+    mla_attn         270 ops  1452.7 ms  11.2%   76.4 GMAC/s
+    gemm_q4k_i8_r1  3920 ops  1307.2 ms  10.1%   10.5 GMAC/s
+  This is the same CpuBackend::mla_attention the GLM A/B fixed (GLM-4.7-Flash
+  is a deepseek2 file): MLA is 11.2% of the run, not the 60-70% it was before
+  the batched body. The deepseek2 win is confirmed on the actual model.
+
+2. THE EXPERT COPY IS NOT THE BOTTLENECK (hypothesis refuted)
+
+  CpuBackend::weights_in_place() is true, so ExpertCache can hand the engine a
+  descriptor that points straight at the GGUF mapping. Implemented as
+  ExpertCache::set_mapped_ok + a mapped_ descriptor cache (one per layer,
+  expert; built at the mapping; never evicted). Engine opt-in:
+  KRK_EXPERT_MAPPED=1. Default stays the pool.
+
+  GLM-4.7-Flash CPU, 242-token prompt, --max-tokens 8:
+    arm       prefill        decode        private RAM   in place / COLD
+    pool      25.2 tok/s     7.0 tok/s     20474 MiB     0 / 2000
+    mapped    25.3 tok/s     6.2 tok/s      9935 MiB     3346 / 0
+
+  The copy is GONE (100% in place, zero COLD, 10.5 GiB less private memory)
+  and the run is not faster. Component rows say why:
+    gemm_q4k_i8_rN   pool 754.9 us/op 194.3 GMAC/s  ->  mapped 1271.2 us 114.9
+    gemm_q4k_i8_r1   pool 192.4 us/op  17.9 GMAC/s  ->  mapped  336.8 us 10.2
+  A 1.77 MiB slice reads at 9.2 GB/s from a recycled pool cell and 5.3 GB/s
+  from the 16 GiB mapping (4 KiB pages; the pool's anonymous cells keep their
+  TLB entries). Removing the 10.6 GiB first-pass copy saves exactly what the
+  slower reads cost, so prefill is neutral, and decode is neutral-to-worse.
+
+  llama.cpp on the same file is pp256 55.06 / tg8 14.74 and it also reads the
+  mapping. At the same storage strategy its GEMV is still ~2.8x faster than
+  ours (14.7 vs 5.3 GB/s per slice), so the remaining gap is the kernel, not
+  the copy. The mapped arm ships as an opt-in for the memory trade and as the
+  measurement that closed this branch.
+
+3. STATE AFTER THIS
+  Kraken suite 8323/8323. GLM CPU default 25.2/7.0 (llama 55.06/14.74).
+  DeepSeek 2 27.8/7.4, MLA 11.2%. Next: the rN/r1 expert read rate
+  (1.77 MiB in 754.9 us = 2.3 GB/s of weight per op at 242 tokens), which is
+  where the 2x to llama sits.

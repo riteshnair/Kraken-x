@@ -7540,11 +7540,24 @@ bool Engine::configure_expert_cache(std::string *err) {
         // A positive explicit request remains a real bounded read-through tier.
         if (cfg_.expert_warm_mb <= 0) warm = 0;
         if (cfg_.expert_warmup < 0) cfg_.expert_warmup = 0;
+        // Read the experts where they already are. The mapping is host memory,
+        // so a pool cell is a second copy of the routed set plus one memcpy per
+        // expert per run. MEASURED, and it is NOT a speed win: prefill 25.3 vs
+        // 25.2 (neutral -- the copy and slower mapping reads cancel), decode 6.2
+        // vs 7.0 (a 16 GiB mapping loses to recycled pool cells on TLB/page
+        // size: 5.3 vs 9.2 GB/s per 1.77 MiB slice). What it does buy is memory:
+        // private 20.5 GiB -> 9.9 GiB, in-place 3346/3346, zero COLD misses.
+        // Opt-in (KRK_EXPERT_MAPPED=1) for that trade; the pool stays the default.
+        const char *mapped_env = std::getenv("KRK_EXPERT_MAPPED");
+        const bool mapped_on =
+            mapped_env && mapped_env[0] && std::string(mapped_env) == "1";
+        if (mapped_on) model_.experts().set_mapped_ok(true);
         // Explicit warmup=1 and warm-prefetch remain valid with a requested
         // host tier; only their automatic forms default off on CPU.
-        KRK_INFO("expert cache: cpu host-resident pool %.0f MiB for %.0f MiB routed "
-                 "set (bounded by live free RAM/reserves, lazy load, no VRAM tier)",
-                 static_cast<f64>(budget) / (1024.0 * 1024.0),
+        KRK_INFO("expert cache: cpu %s for %.0f MiB routed set "
+                 "(bounded by live free RAM/reserves, no VRAM tier)",
+                 mapped_on ? "mapping in place (no copy)"
+                           : "host-resident pool",
                  static_cast<f64>(total_bytes) / (1024.0 * 1024.0));
     }
     model_.set_expert_budget(budget, warm, slot_budget);
