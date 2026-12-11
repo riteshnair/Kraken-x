@@ -1,0 +1,37 @@
+Q4_K expert GEMM tail tile: implemented, measured, reverted -- 2026-12-11
+
+The defect found in `dot_q4_K_q8_k_xR`'s caller (backend_cpu.cpp, kscale
+branch): the row loop handles whole 16- and 8-row tiles, then finishes the
+remainder with one `dot1` per row:
+
+  for (; r + kt <= rows; r += kt) ... dotk(kt, ...);   // kt = 16
+  for (; r + 8 <= rows; r += 8) ... dotk(8, ...);
+  for (; r < rows; r++) ... dot1(...);                 // weight re-read per row
+
+Routed-expert groups are ~15 rows, so the tail was 7 `dot1` calls per output
+row, i.e. 7 more passes over the whole 1.77 MiB matrix (8 passes total against
+the 2 the tile count predicts).
+
+Fix implemented: replace the tail with ONE 8-row tile shifted back to end
+exactly at `rows` (rr = rows - 8), so it never writes past the output and the
+rows it recomputes are bit-identical (deterministic dot). Applied to both
+kscale branches (gemm and gemm_group). Measured, three runs:
+
+  before   34.4 / 34.9 / 35.2 prefill   8.8 / 7.9 / 9.0 decode
+  after    33.8 / 33.4 / 34.8 prefill   8.7 / 8.0 / 7.7 decode
+  rN       580.3 us/op -> 603.7 us/op (243.0 GMAC/s)
+
+No gain, and the component says neutral rather than better. The 7 extra passes
+were L3 hits (1.77 MiB against a 32 MiB L3), so the re-read cost is not the
+limit. REVERTED: the tree is back at b4bebea and the suite stays 8323/8323.
+The host also went noisy during this measurement (the reverted binary then read
+28.2 / 30.6 on the same prompt), so the end-to-end numbers cannot distinguish
+a 3% regression from noise; the component number can, and it is neutral.
+
+What this leaves. rN is 580-604 us/op at ~250 GMAC/s, 15% of the int8 roofline,
+with the weight in L3 and the tail ruled out. The kernel's remaining cost is
+the per-block work itself: eight scalar get_scale_min_k4 unpacks plus the
+per-row min-term madd/2xhadd/cvt chain inside dot_q4_K_q8_k_xR. That is the
+next target, and it needs the per-block instruction budget measured (a
+microbench of one 16-row tile) rather than another end-to-end A/B, because the
+end-to-end noise on this host is now larger than the effect.

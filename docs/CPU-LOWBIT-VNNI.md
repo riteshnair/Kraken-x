@@ -638,3 +638,17 @@ fused single-pass path cannot win on this box, and the remaining lever is the
 15-row GEMM at 252.8 GMAC/s (15% of the int8 roofline) with the weight already
 in L3 (3.0 GB/s of L3 traffic), i.e. kernel arithmetic, not storage. Trace:
 docs/traces/mapped-prefault-2026-12-11.log.
+
+### The 15-row GEMM tail: implemented, neutral, reverted
+
+The kscale row loop finished its remainder with one `dot1` per row, and a
+routed-expert group is ~15 rows, so 7 rows re-read the whole 1.77 MiB matrix
+(8 passes against the 2 the tile count predicts). Replacing the tail with one
+8-row tile shifted back to end exactly at `rows` (bit-identical, no
+out-of-range write) measured **33.8 / 33.4 / 34.8** prefill against
+34.4 / 34.9 / 35.2, and `rN` **603.7 us/op against 580.3** -- neutral, not
+better: the extra passes were L3 hits, so the re-read is not the limit.
+Reverted; the tree is back at b4bebea and the suite stays 8323/8323. The host
+went noisy during the A/B (the reverted binary then read 28.2 / 30.6), which is
+why the component number, not the end-to-end, decides. Trace:
+docs/traces/q4k-tail-tile-2026-12-11.log.
