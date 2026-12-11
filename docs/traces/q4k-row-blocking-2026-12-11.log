@@ -1,0 +1,41 @@
+Expert Q4_K row-blocking A/B on the MoE -- measured 2026-12-11
+
+File    E:\GLM-4.7-Flash-Q4_K_M.gguf (deepseek2 MLA, 64 experts top-4, Q4_K_M)
+Binary  build-hip/kraken.exe --cpu, 242-token prompt, --max-tokens 1, KRK_KPROF
+Each row is one full prefill; `gemm_q4k_i8_rN` is the expert GEMM component.
+
+  configuration                  rN us/op   GMAC/s   prefill tok/s
+  default (KROWS 16, TILE 32)      658.3     222.9      27.9
+  KRK_CPU_Q4K_KROWS=8              748.5     196.0      25.9
+  KRK_CPU_Q4K_KROWS=32             735.7     199.4      26.0
+  KRK_CPU_Q4K_TILE=64              741.1     198.0      25.3
+  KRK_CPU_Q4K_TILE=8               676.9     216.8      27.5
+
+CONCLUSION: the kernel is NOT re-reading the weight once per row, and the
+requested 4-8 row weight-reuse variant LOSES. krows=16 is the best of the
+three blockings and is already the default; 8 and 32 both cost more than they
+save (accumulator pressure). Tile 8 is within 3% of the default, tile 64 is
+worse. No change is justified by these numbers.
+
+What this leaves for the rN gap. At 27.9 tok/s the prefill is 8.67 s:
+  gemm_q4k_i8_rN   2.89 s  (33%, 222.9 GMAC/s of a 1634 int8 roofline)
+  mla_attn         1.31 s  (15%,  87.9 GMAC/s of an 893 f32 roofline)
+  gemm_q6k_rN      ~0.6 s
+  silu/rms/f16     ~0.4 s
+  untracked        ~3.4 s  -- the 10.6 GiB expert copy at ~3.1 GB/s
+llama.cpp on the same file is pp256 55.06: 4.4 s with no copy at all.
+
+The copy is the largest single untracked item and the mapped arm removed it
+(measured: private RAM 20474 -> 9935 MiB, in-place 3346/3346) but the mapping's
+own reads are 5.3 GB/s against 9.2 from recycled pool cells, so end to end it
+was neutral. Both arms read the routed set once per run; the pool additionally
+writes and re-reads it.
+
+Next candidate, in cost order: (a) make the pool copy together with the first
+GEMM read (copy-on-acquire is 3.1 GB/s while the GEMM reads the same bytes
+right after), or (b) MLA at 87.9 GMAC/s, which is 15% of prefill and has a
+10x headroom to the f32 roofline. The rN kernel itself is now at the best of
+its own blocking knobs and is not the next win.
+
+Suite unchanged (no source change in this measurement): 8323/8323 from
+docs/traces/ds2-and-mapped-experts-2026-12-11.log's run.

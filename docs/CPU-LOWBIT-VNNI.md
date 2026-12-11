@@ -525,3 +525,22 @@ copy was **not** the bottleneck. Shipped opt-in for the memory trade; the pool
 stays the default. llama reads the mapping too and its GEMV is still ~2.8x
 faster, so the rN/r1 read rate is the remaining target. Trace:
 docs/traces/ds2-and-mapped-experts-2026-12-11.log.
+
+### The expert GEMM's row blocking: 16 is already the best; 4-8 rows loses
+
+The requested weight-reuse variant was measured against the shipped kernel on
+GLM-4.7-Flash CPU prefill (242 tokens, `gemm_q4k_i8_rN`):
+
+| configuration | us/op | GMAC/s | prefill |
+|---|---:|---:|---:|
+| **default (KROWS 16, TILE 32)** | **658.3** | **222.9** | **27.9** |
+| KROWS=8 | 748.5 | 196.0 | 25.9 |
+| KROWS=32 | 735.7 | 199.4 | 26.0 |
+| TILE=64 | 741.1 | 198.0 | 25.3 |
+| TILE=8 | 676.9 | 216.8 | 27.5 |
+
+The kernel is not re-reading the weight per row, and 8 or 32 rows per block
+cost more than they save (accumulator pressure). The default stands. At 27.9
+tok/s the 8.67 s prefill is rN 2.89 s, MLA 1.31 s, q6k/silu/f16 ~1.0 s, and
+~3.4 s of untracked expert copy at 3.1 GB/s -- llama's 4.4 s has no copy at
+all. Trace: docs/traces/q4k-row-blocking-2026-12-11.log.
