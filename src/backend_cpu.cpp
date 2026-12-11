@@ -1075,6 +1075,73 @@ public:
         return true;
     }
 
+    // ---- decoded turbo3/rot4 KV mirror -----------------------------------
+    // The packed cache stores the rotated basis in 3-4 bits. Decoding every
+    // key on every attention call is what made a 1-token decode cost 0.8 ms
+    // per layer; the mirror decodes each row ONCE when it is appended and the
+    // attention body then reads f32 in place. Same `pk_decode_row`, same
+    // row arithmetic, so the bits are identical to decoding on the fly.
+    struct KvMirror {
+        std::vector<f32> k, v;
+        i64 upto = 0;
+        i64 hd = 0, n_kv = 0;
+        i32 kind = -1;
+    };
+    mutable std::mutex kv_mu_;
+    std::unordered_map<u64, KvMirror> kv_mirrors_;
+
+    bool kv_mirror_get(const AttnDesc &d, const void *kc, const void *vc,
+                       i64 rowb, KvPack kind, const f32 **mk, const f32 **mv,
+                       i64 *mstride) {
+        static const i64 cap_mb = [] {
+            const char *e = std::getenv("KRK_CPU_KV_F32_MB");
+            return e ? static_cast<i64>(std::atol(e)) : static_cast<i64>(256);
+        }();
+        if (cap_mb <= 0 || d.hd <= 0 || d.n_kv <= 0 || attn_multiseq(d))
+            return false;
+        const i64 end = d.pos0 + d.n_tok;
+        if (end <= 0) return false;
+        const i64 need = end * d.n_kv * d.hd * 4 * 2;
+        if (need > cap_mb * 1024 * 1024) return false;
+        u64 key = static_cast<u64>(reinterpret_cast<uintptr_t>(kc)) *
+                     0x9E3779B97F4A7C15ull ^
+                 (static_cast<u64>(reinterpret_cast<uintptr_t>(vc)) << 3) ^
+                 (static_cast<u64>(d.layer) << 1) ^ static_cast<u64>(d.n_kv);
+        std::lock_guard<std::mutex> g(kv_mu_);
+        KvMirror &m = kv_mirrors_[key];
+        if (m.hd != d.hd || m.n_kv != d.n_kv ||
+            m.kind != static_cast<i32>(kind)) {
+            m.k.clear();
+            m.v.clear();
+            m.upto = 0;
+            m.hd = d.hd;
+            m.n_kv = d.n_kv;
+            m.kind = static_cast<i32>(kind);
+        }
+        const size_t want = static_cast<size_t>(end * d.n_kv * d.hd);
+        if (m.k.size() < want) {
+            m.k.resize(want);
+            m.v.resize(want);
+        }
+        i64 start = d.pos0 == 0 ? 0 : m.upto;
+        if (start > d.pos0 || start < 0) start = 0;
+        for (i64 p = start; p < end; p++) {
+            for (i64 h = 0; h < d.n_kv; h++) {
+                const u8 *rk = attn_row_ptr(d, kc, false, 0, p) + h * rowb;
+                const u8 *rv = attn_row_ptr(d, vc, true, 0, p) + h * rowb;
+                pk_decode_row(rk, d.hd, kind,
+                              m.k.data() + (p * d.n_kv + h) * d.hd);
+                pk_decode_row(rv, d.hd, kind,
+                              m.v.data() + (p * d.n_kv + h) * d.hd);
+            }
+        }
+        m.upto = end;
+        *mk = m.k.data();
+        *mv = m.v.data();
+        *mstride = d.n_kv * d.hd;
+        return true;
+    }
+
     void *alloc(size_t bytes) override { return host_alloc(bytes); }
     void release(void *p) override { npu_flush_(); host_free(p); }
 
@@ -2887,6 +2954,47 @@ public:
                 const char *e = std::getenv("KRK_CPU_ATTN_GATHER");
                 return !(e && e[0] == '0');
             }();
+            // Decoded mirror first: the pack is decoded once per appended row,
+            // not once per (token, key). The row body and its arithmetic are
+            // unchanged, so this is bit-identical to the decode-on-the-fly arm.
+            if (turbo_vec && !attn_multiseq(d)) {
+                const f32 *mk = nullptr, *mv = nullptr;
+                i64 ms = 0;
+                if (kv_mirror_get(d, kcache, vcache, rowb, kind, &mk, &mv, &ms)) {
+                    par_for(d.n_head, 1,
+                            4.0 * static_cast<f64>(units) * (d.pos0 + d.n_tok) * hd,
+                            [&](i64 hb, i64 he) {
+                                std::vector<f32> scores, qr;
+                                f32 outrow[256];
+                                for (i64 h = hb; h < he; h++) {
+                                    const i64 hkv = n_rep > 0 ? h / n_rep : 0;
+                                    const uint32_t seed = krk::turbo_seed(
+                                        static_cast<i32>(d.layer),
+                                        static_cast<i32>(hkv));
+                                    qr.resize(static_cast<size_t>(hd));
+                                    for (i64 t = 0; t < d.n_tok; t++) {
+                                        const AttnRange r = attn_range(d, t);
+                                        if (r.n_vis <= 0) continue;
+                                        const i64 pos = attn_pos(d, t);
+                                        scores.resize(static_cast<size_t>(r.n_vis));
+                                        krk::turbo_rotate(
+                                            qf + t * (d.n_head * hd) + h * hd,
+                                            qr.data(), hd, seed);
+                                        const f32 *kb = mk + r.j_lo * ms + hkv * hd;
+                                        const f32 *vb = mv + r.j_lo * ms + hkv * hd;
+                                        attn_row_avx2_q(
+                                            qr.data(), h, kb, vb, ms, outrow, d,
+                                            pos - (r.n_vis - 1), r, scores.data());
+                                        krk::turbo_unrotate(
+                                            outrow,
+                                            of + t * (d.n_head * hd) + h * hd, hd,
+                                            seed);
+                                    }
+                                }
+                            });
+                    return;
+                }
+            }
             if (turbo_vec && turbo_gather && !attn_multiseq(d)) {
                 par_for(d.n_head, 1,
                         4.0 * static_cast<f64>(units) * (d.pos0 + d.n_tok) * hd,

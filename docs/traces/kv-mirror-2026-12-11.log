@@ -1,0 +1,6 @@
+KV mirror A/B, 1.5B Q4_K_M, 505-token prompt, 1024 ctx
+mirror on:  prefill 223.9 / 218.6 / 220.5 tok/s; decode 26.6 / 27.1 / 27.1
+mirror off (KRK_CPU_KV_F32_MB=0): prefill 179.5; decode 17.9
+prefill hash, mirror on  chunk 1/8/32: 1aeb9c7445acbd35 02fa58cdb94f4c71 (identical)
+prefill hash, mirror off chunk 8:     1aeb9c7445acbd35 02fa58cdb94f4c71 (identical)
+suite 8323/8323

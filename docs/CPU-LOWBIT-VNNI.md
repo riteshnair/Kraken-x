@@ -347,3 +347,29 @@ llama's ~854, and the 16-row loop's weight unpack is the part left.
 
 Traces: `docs/traces/q4kx8-kernel-2026-12-11.log`, `q4kx8-ab-2026-12-11.log`,
 `camne-q4kx8-2026-12-11.log`, `tests-8323-q4kx8-2026-12-11.log`.
+
+### Decoded KV mirror: decode 15.3 -> 27.1, prefill 178 -> 220
+
+The turbo3/rot4 cache was decoded per (token, key) on every attention call:
+0.8 ms per layer per decode token, and every prefill chunk re-decoded the
+whole history. `BackendCpu` now keeps a per-layer f32 mirror of the decoded
+rotated-basis K/V, extended only for the positions the call appends, and
+attention reads it in place with the same `attn_row_avx2_q` body.
+`KRK_CPU_KV_F32_MB` caps it (256 MB default, 0 disables); the 1.5B at 1024
+context uses ~59 MB.
+
+It is a pure performance change: the prefill hash with the mirror on and off
+is the same `1aeb9c7445acbd35` / `02fa58cdb94f4c71`, and chunk 1/8/32 agree.
+
+| 1.5B Q4_K_M, 505-token prompt | before | mirror |
+|---|---:|---:|
+| prefill | 178.0 tok/s | **218.6-223.9 (median 220.5)** |
+| decode 32 | 15.3 tok/s | **26.6-27.1** |
+
+Against llama.cpp CPU: pp512 277.32 (we are 1.26x behind, was 1.56x), tg32
+33.5 (26.6-27.1 is 1.24x behind, was 2.2x). Suite 8,323/8,323.
+
+What remains is the prefill GEMM rate: the engine aggregates ~546 GFLOP/s
+against llama's ~854, almost all in the Q4_K/q4_Kx8 16-row loop. The next
+lever is its weight unpack / row-tile balance, plus the same mirror idea is
+now available for any attention-heavy family.
