@@ -470,6 +470,43 @@ static int bench_tile() {
         dot_q4_K_q8_k_x32(w.data(), xq32.data(), dx32.data(), bs32.data(), n_in,
                           n_in, nblocks, nblocks * 8, out.data(), 1);
     });
+    // Q6_K, same 2048-wide tile. In-model q6k_rN runs at 225.7 GMAC/s against
+    // q4k's 422.7 after krows=8 and the unpack count were ruled out; qv[8] is
+    // built once per block and reused for every row, so if the per-MAC rate is
+    // flat across widths the limit is the row loop (qv[8]+scv[8]+scv16+sum[ROWS]
+    // against 16 YMM), not the unpack.
+    std::vector<uint8_t> w6(static_cast<size_t>(nblocks) * 210);
+    fill_q6k(w6, nblocks);
+    std::vector<int8_t> xq16(static_cast<size_t>(32) * n_in);
+    std::vector<float> dx16(static_cast<size_t>(32) * nblocks);
+    std::vector<int16_t> bs16(static_cast<size_t>(32) * nblocks * 16);
+    for (int r = 0; r < 32; r++) {
+        const f32 *src = xf.data() + static_cast<size_t>(r % 16) * n_in;
+        quantize_q8_row_k16(src, n_in, xq16.data() + static_cast<size_t>(r) * n_in,
+                            dx16.data() + static_cast<size_t>(r) * nblocks,
+                            bs16.data() + static_cast<size_t>(r) * nblocks * 16);
+    }
+    auto run_q6 = [&](int tr, const std::function<void()> &fn) {
+        const double t0 = now_s();
+        for (int i = 0; i < iters; i++) fn();
+        const double dt = now_s() - t0;
+        sink += out[0];
+        std::printf("  q6k x%-2d rows        %8.2f ns/call %6.1f GMAC/s/tile\n",
+                    tr, dt / iters * 1e9,
+                    static_cast<double>(tr) * n_in / (dt / iters) / 1e9);
+    };
+    run_q6(8, [&] {
+        dot_q6_K_q8_k_x8(w6.data(), xq16.data(), dx16.data(), bs16.data(), n_in,
+                         n_in, nblocks, nblocks * 16, out.data(), 1);
+    });
+    run_q6(16, [&] {
+        dot_q6_K_q8_k_x16(w6.data(), xq16.data(), dx16.data(), bs16.data(), n_in,
+                          n_in, nblocks, nblocks * 16, out.data(), 1);
+    });
+    run_q6(32, [&] {
+        dot_q6_K_q8_k_x32(w6.data(), xq16.data(), dx16.data(), bs16.data(), n_in,
+                          n_in, nblocks, nblocks * 16, out.data(), 1);
+    });
     run("local full", [&] {
         tile_variant<true, true>(w.data(), xq.data(), dx.data(), bs.data(),
                                  n_in, out.data());

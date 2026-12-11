@@ -1,0 +1,33 @@
+Q6_K tile microbench: the kernel is not the gap -- 2026-12-11
+
+Extends KRK_BENCH_TILE (tools/bench_q4k_k.cpp) with the same 16-row tile in
+Q6_K (210-byte blocks, quantize_q8_row_k16, n=2048, 300000 iterations).
+
+  tile variant        ns/call   GMAC/s/tile
+  Q4_K x8             212.76     77.0
+  Q4_K x16            419.27     78.2
+  Q4_K x32            966.44     67.8     (spills)
+  Q6_K x8             248.06     66.0
+  Q6_K x16            472.66     69.3
+  Q6_K x32            925.07     70.8     (does NOT spill)
+
+Two conclusions, both against the standing hypothesis:
+
+1. REGISTER PRESSURE IS REFUTED for Q6_K. Wider is flat-to-better (66.0 -> 70.8),
+   while Q4_K falls at x32 (78.2 -> 67.8). The extra scv[8] does not break it.
+2. THE KERNEL IS NOT THE IN-MODEL GAP. Single-thread, Q6_K is 11% behind Q4_K
+   (69.3 vs 78.2). In model, q6k_rN is 225.7 against q4k's 422.7 -- 1.87x.
+   Divide by the single-thread rate and the scaling is:
+     Q4_K  422.7 / 78.2 = 5.4x
+     Q6_K  225.7 / 69.3 = 3.3x
+
+So the 1.87x is a THREAD-SCALING deficit, not arithmetic: the Q6_K matrices do
+not hand enough column blocks to 8 threads. That is a granularity problem in
+the dispatch for those shapes, and the fix is there (block count per matrix /
+which matrices Q6_K covers), not in the 6-bit unpack or the register budget.
+
+The min-term fold already shipped (212.3 -> 225.7) stands: it is a real 6% on
+the component and is measured by the same bench (the Q4_K "no min chain" row is
+97.4 vs 75.1 full, i.e. the chain is still 22% of a tile).
+
+Suite unchanged (bench tool only): 8323/8323 at bb53210.
