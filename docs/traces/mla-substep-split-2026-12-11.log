@@ -1,0 +1,37 @@
+MLA sub-step split -- measured 2026-12-11
+
+File    E:\GLM-4.7-Flash-Q4_K_M.gguf (deepseek2 MLA lite, 20/1 heads, kv 512 +
+        rope 64)
+Binary  build-hip/kraken.exe --cpu, 242-token prompt, --max-tokens 1, KRK_KPROF
+Calls   94 = 47 prefill + 47 one-token decode (the sampler runs one step)
+
+  component      calls      us total   share of MLA
+  mla_attn          94     1200339          --
+    mla_core        94      746340         62.2%   score+softmax+wsum+outproj
+    mla_absorb      94      352969         29.4%   q_nope x the head's f16 table
+    mla_krot        94        4758          0.4%   one rotation per position
+    remainder                             ~8%     zero-init of qabs/qpe
+
+  mla_core   155.2 GMAC/s of the 893 f32 roofline   (the counter's MAC formula
+             uses npos for every unit, so the true rate is ~60 GMAC/s; either
+             way it is under 20% of the ceiling)
+  mla_absorb  63.6 GMAC/s, 7.1% of the roofline
+
+Reading:
+  * mla_krot is now 5 ms; the per-position rotation is not a cost any more.
+  * The two f32 GEMM-shaped halves (absorb, out-projection) are the same
+    arithmetic: one f16 table row per head against one vector per row. At
+    rb=8 the table is re-read 31 times per head; at rb=64 the accumulator
+    leaves L1 (measured earlier: 1.19 -> 1.76 s). 16 rows per block is the
+    untested middle, and the zero-init can be dropped because every element
+    of qabs is written by the absorb (the memset is only needed for rows
+    whose nope slice is untouched, which cannot happen).
+  * The score loop's cost is the horizontal reduction per key (one hadd chain
+    per (row, head, key)). The head-blocked restructure that removed the
+    redundant cache reads was measured NEUTRAL (1.31 vs 1.19 s) and was
+    reverted, which is consistent with the reduction, not the traffic, being
+    the limit.
+
+MLA is 17% of this prefill (1.20 of 8.97 s); the expert GEMM is 42% and the
+untracked expert copy ~38%. At 27.0 tok/s against llama's 55.06 the remaining
+work is spread, not concentrated in one row.

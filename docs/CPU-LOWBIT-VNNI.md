@@ -544,3 +544,16 @@ cost more than they save (accumulator pressure). The default stands. At 27.9
 tok/s the 8.67 s prefill is rN 2.89 s, MLA 1.31 s, q6k/silu/f16 ~1.0 s, and
 ~3.4 s of untracked expert copy at 3.1 GB/s -- llama's 4.4 s has no copy at
 all. Trace: docs/traces/q4k-row-blocking-2026-12-11.log.
+
+### MLA sub-step split: core 62%, absorb 29%, and the keys are free
+
+Instrumented the batched MLA body with three sub-rows (`mla_absorb`,
+`mla_krot`, `mla_core`) on GLM-4.7-Flash CPU prefill (242 tokens). MLA is
+1.20 s of an 8.97 s prefill (17%): `mla_core` 0.746 s (62% of MLA),
+`mla_absorb` 0.353 s (29%), `mla_krot` 0.005 s (0.4%) -- the per-position
+key rotation is no longer a cost. The two GEMM-shaped halves both sit under 20%
+of the f32 roofline; the score loop's limit is the per-key horizontal
+reduction, not cache traffic (the head-blocked restructure measured neutral
+and was reverted). Suite 8323/8323 with the instrumentation in (it compiles
+out when KRK_KPROF is off). Trace:
+docs/traces/mla-substep-split-2026-12-11.log.

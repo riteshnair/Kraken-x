@@ -3734,6 +3734,10 @@ public:
         // for one head, so that head's table is read once per block.
         const i64 rb = 8;
         const i64 nrb = (nt + rb - 1) / rb;
+        {
+        KRK_KTIME_MAC("mla_absorb",
+                      static_cast<f64>(nt) * nh * nope * kv,
+                      isa_peak_gmacs(false));
         par_for(nh * nrb, 1, 2.0 * static_cast<f64>(nt) * nh * (nope + vd) * kv,
                 [&](i64 b, i64 e) {
                     for (i64 task = b; task < e; task++) {
@@ -3761,9 +3765,13 @@ public:
                         }
                     }
                 });
+        }
 
         // (2) rotate each cached key ONCE. Key t is rotated at position t --
         // the scalar body does the same, inside the per-head loop.
+        {
+        KRK_KTIME_MAC("mla_krot", 2.0 * static_cast<f64>(npos) * rope,
+                      isa_peak_gmacs(false));
         par_for(npos, 16, 2.0 * static_cast<f64>(npos) * rope,
                 [&](i64 b, i64 e) {
                     for (i64 t = b; t < e; t++) {
@@ -3779,9 +3787,16 @@ public:
                         }
                     }
                 });
+        }
 
         // (3) score, softmax, weighted sum, output projection.
         const i64 units = nt * nh;
+        {
+        KRK_KTIME_MAC("mla_core",
+                      static_cast<f64>(units) *
+                          (2.0 * static_cast<f64>(npos) * (kv + rope) +
+                           static_cast<f64>(nope + vd) * kv),
+                      isa_peak_gmacs(false));
         par_for(units, 1,
                 4.0 * static_cast<f64>(units) * static_cast<f64>(npos) * kv,
                 [&](i64 b, i64 e) {
@@ -3821,6 +3836,7 @@ public:
                                                  w + (h * hv + nope + dd) * kv, kv);
                     }
                 });
+        }
     }
 
     void mla_attention(void *out, const void *q, const void *cache,
