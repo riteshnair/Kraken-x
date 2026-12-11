@@ -267,3 +267,38 @@ lever, but on the Q4_K share alone a 1.3x kernel lands near 200 tok/s, not
 277: it needs the q8_Kx4 activation interleave and the 4-value-lane shuffle
 kernel (one `vpmaddwd` per two sub-blocks instead of one per sub-block) to
 reach llama's madd ratio. That is the next change.
+
+### Next: the 4-value-lane `q4_Kx8` repack (design, not yet landed)
+
+The measured ceiling says the remaining change must reduce the `vpmaddwd`
+count, not the epilogue. The layout to implement, mirroring llama.cpp's
+`GGML_USE_CPU_REPACK`:
+
+- **`block_q4_Kx8`** (1152 B per 8 output rows per 256 values):
+  `d[8]` f16, `dmin[8]` f16, `scales[96]` (the 8 rows' 12 scale bytes packed
+  per sub-block: 24 B per pair of sub-blocks, 4 pairs), `qs[1024]` where
+  chunk `i` (8 bytes) is row `i % 8`, source bytes `(i / 8) * 8`. Build it at
+  load; `n_out % 8 == 0` or the tail group is padded with `d = 0`.
+- **`block_q8_Kx4`** activation (1056 B per 4 rows per 256 values):
+  `d[4]` f32, `qs[1024]` byte-interleaved (`qs[j]` = row `j % 4`, position
+  `j / 4`), `bsums[64]` with `bsums[(j >> 6) * 4 + (j & 3)] += qs[j]`, i.e.
+  a sum per 64-value group per row. `quantize_q8_kx4()` builds it from four
+  row pointers.
+- **Kernel**: 8 columns x 16 rows per pass. Per 64-value sub-block pair:
+  8 raw 32-byte loads, nibble split, the two `shuffle_epi32` patterns
+  (136/221), four `maddubs` per 4-column set summed in **int16**, then one
+  `vpmaddwd` per set with the two 16-value scales. 16 `acc_rows` +
+  16 `acc_min_rows` spill to L1; the f32 scale is applied once per block.
+- **Oracle gates**: (1) dequantizing every row of the repacked buffer equals
+  `dequant_row(Q4_K)` and the text; (2) the kernel against
+  `dequant_row` x dequantized activation at 505 rows; (3) the suite's chunk
+  gates.
+- **Wiring**: a lazy repack cache in `BackendCpu` keyed by
+  `(w, n_in, n_out)`, built once under a mutex, plus an x4 activation buffer
+  for each 4-row group. `KRK_CPU_Q4K_REPACK=0` selects the current q8_k tier.
+
+Expected: the Q4_K `vpmaddwd` count per 32 values x 8 columns halves and the
+f32 epilogue drops 8x; on the current 2.27 s Q4_K share that is ~1.25-1.35x,
+i.e. roughly 180-200 tok/s overall. It is the largest remaining lever but it
+does not, by itself, close the 1.81x to llama's 277.3 -- and it is a
+multi-stage kernel change that must land with all three gates above.
