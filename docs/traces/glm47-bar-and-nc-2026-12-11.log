@@ -1,0 +1,37 @@
+Column-block sweep + the GLM-4.7-Flash community bar -- 2026-12-11
+
+A/B on KRK_CPU_GEMM_NC (the gemm column-block width, default 64 for Q4_K):
+
+  nc    prefill    rN us/op   rN GMAC/s
+   32   37.5       557.1      261.5
+   64   36.0       559.7      260.3
+  128   35.2       630.4      231.1
+  256   34.6       628.5      231.8
+
+Smaller blocks are marginally better (barrier/tail balance) and larger ones
+clearly worse; 32 vs 64 is inside the noise. No default change is justified.
+
+THE BAR. Community GLM-4.7-Flash results (loftllc.dev benchmark), same model:
+
+  pattern                    max PP     avg TG
+  A  CPU-only                100.32     20.23
+  B  experts on CPU (hybrid) 1635.35    66.84
+  C  experts on GPU (full)   3723.34    99.42
+
+Our measured arms on this box: CPU 37.3 / 8.6-8.9; GPU with an 8 GiB pinned
+WARM tier 49.5 / 7.2.
+
+WHAT PATTERN A IMPLIES. 100.32 tok/s x 2.67 GMAC/token of routed-expert work
+is ~268 GMAC/s of effective GEMM. Our rN measures 261.5 GMAC/s -- 98% of the
+rate the CPU-only champion needs. So the GEMM is NOT our prefill gap. At
+261.5 GMAC/s the GEMM alone is 10.3 ms/token (= 97 tok/s); the other 17.4 ms
+are MLA 4.6 + expert copy 6.2 + q6k/silu/f16/rms ~4 + alloc, which is why we
+land at 37.3. Reaching 100 tok/s means MLA must go to ~0.5 ms/token and the
+copy to ~0 -- not a faster GEMM.
+
+Decode: 20.23 tok/s is 49.4 ms/token against our 116 ms; r1 is 971 ops x
+132 us = 128 ms, so decode is a per-op GEMV rate problem (~2.4x).
+
+PATTERNS B/C are the larger opportunity: 1635/66.84 and 3723/99.42 against our
+49.5/7.2. That is a 33x prefill gap in the GPU expert-streaming path, not in
+the CPU engine, and it is where the benchmark says the real headroom is.
