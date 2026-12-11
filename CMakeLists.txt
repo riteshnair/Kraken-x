@@ -805,6 +805,9 @@ if(KRK_HIP_AVAILABLE)
     # measurement: `(T(N) - T(1)) / (N - 1)`. This is the number the perf plan's
     # acceptance criteria are written against, because the engine's own per-op
     # timer cannot see below the ~10-27 µs an event record costs.
+    add_executable(kraken-probe-q4kx8 tools/probe_q4k_x8.cpp)
+    target_link_libraries(kraken-probe-q4kx8 PRIVATE krk_core)
+
     add_executable(kraken-bench tools/bench_ops.cpp)
     target_link_libraries(kraken-bench PRIVATE krk_core krk_hip)
 

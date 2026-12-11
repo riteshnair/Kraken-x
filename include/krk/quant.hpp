@@ -305,6 +305,15 @@ f32 dot_q4_K_q8_sx(const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx, i64 
 void dot_q4_K_q8_sx_x8(const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx,
                        i64 n, i64 rstride, i64 dstride, i64 sstride, f32 *out,
                        i64 out_stride);
+// The same 32-row tile: one block decode for 32 activation rows. The per-row
+// arithmetic is x8's; only the loop nest changes. Fast on AVX2 by default,
+// per-row scalar under KRK_CPU_DOT_EXACT=1.
+void dot_q4_K_q8_sx_x32(const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx,
+                        i64 n, i64 rstride, i64 dstride, i64 sstride, f32 *out,
+                        i64 out_stride);
+void dot_q4_K_q8_sx_x64(const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx,
+                        i64 n, i64 rstride, i64 dstride, i64 sstride, f32 *out,
+                        i64 out_stride);
 f32 dot_q4_K_q8(const u8 *w, const i8 *xq, const f32 *dx, i64 n);
 // The same dot with four accumulation chains instead of one. The serial form
 // is a 16-deep FMA dependency chain per 256-value block and measures 0.77% of

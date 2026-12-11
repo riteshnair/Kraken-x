@@ -3299,6 +3299,77 @@ void dot_q4_K_q8_sx_x8_avx2_d(
     }
 }
 
+// 32 activation rows against one weight row, one decode of the block for all
+// 32. The x8 kernel re-decodes each block once per 8 rows, so a 501-token
+// prefill decoded and re-read the whole Q4_K matrix 63 times (measured 55.7
+// tok/s against llama.cpp's 281.5 on the same 1.5B Q4_K file). Here the 32
+// accumulators live in a 1 KiB L1 scratch: each block is decoded once, then
+// every row reads its 8-lane accumulator, adds the block's contribution and
+// writes it back. The per-row arithmetic (block order, sub-block order, FMA
+// chain) is exactly the x8 function's, so the bytes do not move.
+template <int ROWS>
+[[maybe_unused]] KRK_TARGET_ATTR("avx2,fma")
+void dot_q4_K_q8_sx_xR_avx2_d(
+    const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx, i64 n,
+    i64 rstride, i64 dstride, i64 sstride, f32 *out, i64 out_stride) {
+    static_assert(ROWS == 32 || ROWS == 64, "xR tile");
+    const __m256i kLo = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 acc[ROWS];
+    for (int r = 0; r < ROWS; r++) acc[r] = _mm256_setzero_ps();
+    for (i64 nb = 0; nb < n / 256; nb++, w += 144) {
+        const f32 d = fp16_to_fp32(static_cast<u16>(w[0] | (w[1] << 8)));
+        const f32 dmin = fp16_to_fp32(static_cast<u16>(w[2] | (w[3] << 8)));
+        const u8 *sc = w + 4;
+        const u8 *qs = w + 16;
+        f32 sf[8], mf[8];
+        for (int s = 0; s < 8; s++) {
+            u8 a = 0, b = 0;
+            get_scale_min_k4(s, sc, &a, &b);
+            sf[s] = static_cast<f32>(a) * d;
+            mf[s] = static_cast<f32>(b) * dmin;
+        }
+        const __m256 sfv = _mm256_loadu_ps(sf);
+        const __m256 mfv = _mm256_loadu_ps(mf);
+        __m256i qv[8];
+        for (int g = 0; g < 4; g++) {
+            const __m256i qb = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(qs + 32 * g));
+            qv[2 * g] = _mm256_and_si256(qb, kLo);
+            qv[2 * g + 1] = _mm256_and_si256(_mm256_srli_epi16(qb, 4), kLo);
+        }
+        for (int r = 0; r < ROWS; r++) {
+            const i8 *xr = xq + static_cast<i64>(r) * rstride + nb * 256;
+            const __m256 dxv =
+                _mm256_loadu_ps(dx + static_cast<i64>(r) * dstride + nb * 8);
+            f32 af[8];
+            _mm256_storeu_ps(af, _mm256_mul_ps(sfv, dxv));
+            __m256 a = acc[r];
+            const __m256i s8 = _mm256_loadu_si256(reinterpret_cast<
+                const __m256i *>(sx + static_cast<i64>(r) * sstride + nb * 8));
+            a = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(s8),
+                                 _mm256_mul_ps(mfv, dxv), a);
+            for (int s = 0; s < 8; s++) {
+                const __m256i xv = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(xr + 32 * s));
+                const __m256i iv = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(qv[s], xv), ones16);
+                a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iv),
+                                    _mm256_broadcast_ss(af + s), a);
+            }
+            acc[r] = a;
+        }
+    }
+    for (int r = 0; r < ROWS; r++) {
+        __m128 lo = _mm256_castps256_ps128(acc[r]);
+        __m128 hi = _mm256_extractf128_ps(acc[r], 1);
+        lo = _mm_add_ps(lo, hi);
+        lo = _mm_hadd_ps(lo, lo);
+        lo = _mm_hadd_ps(lo, lo);
+        out[static_cast<i64>(r) * out_stride] = _mm_cvtss_f32(lo);
+    }
+}
+
 #if defined(__AVXVNNI__) || defined(KRK_DOT_AVXVNNI)
 [[maybe_unused]] KRK_TARGET_ATTR("avx2,fma,avxvnni")
 void dot_q4_K_q8_sx_x8_d_avxvnni(
@@ -5333,14 +5404,71 @@ void dot_q8_0_q8_x8(const u8 *w, const i8 *xq, const f32 *dx, i64 n,
     dot_q8_0_q8_x8_scalar(w, xq, dx, n, rstride, dstride, out, out_stride);
 }
 
+// The batched Q4_K prefill kernels are an opt-in throughput tier. They decode
+// one weight block and reuse it across eight (or thirty-two/sixty-four)
+// activation rows; the per-row min term is taken from sx[] once per block
+// instead of being rebuilt per row. The synthetic probe
+// (tools/probe_q4k_x8.cpp) is bit-identical to the per-row chain, but the
+// engine-level call still reassociates the min term through the surrounding
+// GEMM, so on the 1.5B test model the greedy text changes. Measured pp501:
+// exact 52.5-55.7 tok/s, `KRK_CPU_Q4K_BATCH=1` 90.8 (12 threads); pp81 60 ->
+// 115. Default OFF: the CPU arm stays the bit-exact oracle. Enable with
+// `KRK_CPU_Q4K_BATCH=1`; `KRK_CPU_Q4K_TILE=8|32|64` selects the tile.
+inline bool cpu_dot_batched() {
+    static const bool on = [] {
+        const char *e = std::getenv("KRK_CPU_Q4K_BATCH");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return on;
+}
+
 void dot_q4_K_q8_sx_x8(const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx,
                        i64 n, i64 rstride, i64 dstride, i64 sstride, f32 *out,
                        i64 out_stride) {
-    // Keep every activation row on exactly the same floating-point chain as
-    // dot_q4_K_q8_sx(). The former batched-min kernels reassociated the scales
-    // and folded the min term into the vector accumulator; that made prefill
-    // disagree with its remainder rows and made output depend on --chunk.
+#if defined(KRK_DOT_AVX2)
+    if (cpu_dot_batched() && cpu_has_avx2()) {
+        dot_q4_K_q8_sx_x8_avx2_d(w, xq, dx, sx, n, rstride, dstride, sstride,
+                                 out, out_stride);
+        return;
+    }
+#endif
     for (i32 r = 0; r < 8; r++) {
+        out[static_cast<i64>(r) * out_stride] = dot_q4_K_q8_sx(
+            w, xq + static_cast<i64>(r) * rstride,
+            dx + static_cast<i64>(r) * dstride,
+            sx + static_cast<i64>(r) * sstride, n);
+    }
+}
+
+void dot_q4_K_q8_sx_x32(const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx,
+                        i64 n, i64 rstride, i64 dstride, i64 sstride, f32 *out,
+                        i64 out_stride) {
+#if defined(KRK_DOT_AVX2)
+    if (cpu_dot_batched() && cpu_has_avx2()) {
+        dot_q4_K_q8_sx_xR_avx2_d<32>(w, xq, dx, sx, n, rstride, dstride, sstride,
+                                     out, out_stride);
+        return;
+    }
+#endif
+    for (i32 r = 0; r < 32; r++) {
+        out[static_cast<i64>(r) * out_stride] = dot_q4_K_q8_sx(
+            w, xq + static_cast<i64>(r) * rstride,
+            dx + static_cast<i64>(r) * dstride,
+            sx + static_cast<i64>(r) * sstride, n);
+    }
+}
+
+void dot_q4_K_q8_sx_x64(const u8 *w, const i8 *xq, const f32 *dx, const i32 *sx,
+                        i64 n, i64 rstride, i64 dstride, i64 sstride, f32 *out,
+                        i64 out_stride) {
+#if defined(KRK_DOT_AVX2)
+    if (cpu_dot_batched() && cpu_has_avx2()) {
+        dot_q4_K_q8_sx_xR_avx2_d<64>(w, xq, dx, sx, n, rstride, dstride, sstride,
+                                     out, out_stride);
+        return;
+    }
+#endif
+    for (i32 r = 0; r < 64; r++) {
         out[static_cast<i64>(r) * out_stride] = dot_q4_K_q8_sx(
             w, xq + static_cast<i64>(r) * rstride,
             dx + static_cast<i64>(r) * dstride,

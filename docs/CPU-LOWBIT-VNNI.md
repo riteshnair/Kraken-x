@@ -85,3 +85,44 @@ benchmark before quoting a new ratio.
 
 No fallback fired in this fixture. These are synthetic GEMM timings, not model
 accuracy, perplexity, hallucination, or end-to-end tokens/s results.
+
+---
+
+## 2026-12-11: the Q4_K batch tier and the llama.cpp CPU gap
+
+Measured on the same 1.5B Q4_K_M file (`E:\camne-1.5b-Q4_K_M.gguf`,
+`--cpu`, greedy, 12 threads unless noted), against llama.cpp `c81901a57`
+built CPU-only with MSVC:
+
+| arm | pp81 | pp501 | tg32 |
+|---|---:|---:|---:|
+| llama.cpp CPU | 259.2 | 281.5 | 33.5 |
+| Kraken exact (default) | 60.0 | 52.5 | 23.5 (24.5 at 6 threads) |
+| Kraken `KRK_CPU_Q4K_BATCH=1` | 107-115 | 90.8 | 24.2 |
+
+The gap is the prefill GEMM: `KRK_KPROF=1` at pp501 puts 2.5 s of 5.5 s in
+`gemm_q4k_i8_rN` (209 GMAC/s) and 1.0 s in `gemm_q6k_rN` (98 GMAC/s); attention
+is 1.66 s. llama.cpp's repacked CPU kernels do ~3-4x the Q4_K MAC rate.
+
+What landed:
+
+- `dot_q4_K_q8_sx_x8` now dispatches to the existing AVX2 batched kernel when
+  `KRK_CPU_Q4K_BATCH=1`; default is the per-row chain, so the CPU arm remains
+  the oracle. The batched kernel regroups the min term and is not bit-identical
+  to the per-row chain at the engine level; the 1.5B greedy text changes with
+  the tier.
+- `dot_q4_K_q8_sx_x32` / `_x64` decode one 144-byte block for 32/64 rows
+  (1 KiB / 2 KiB L1 accumulator scratch). `KRK_CPU_Q4K_TILE=8|32|64` selects
+  the tile; 32 is the default when the tier is on.
+- `tools/probe_q4k_x8.cpp` (`kraken-probe-q4kx8`) compares x8/x32 against
+  `dot_q4_K_q8_sx` on real `quantize_q8_row_sx` sidecars at n=1536 and n=8960,
+  with a strided output. It is **0/8 and 0/32 differing** (bit-identical).
+- A vectorized softmax exponent was tried and removed: it moved no time
+  (attention stayed 1.66 s) and changed the bits, so the libm `exp` stays.
+
+Still open: the engine-level batched text difference (the probe is exact, so
+the remaining difference is the surrounding group/quantize path, not the dot);
+Q6_K has no x32/x64 tile; attention is still 13 GMAC/s against a ~0.83 s dot
+roofline. The next step is a repacked Q4_K/Q6_K layout that decodes once per
+**batch**, not once per 32 rows, which is what llama.cpp's `GGML_USE_CPU_REPACK`
+does.

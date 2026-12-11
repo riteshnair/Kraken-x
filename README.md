@@ -17,7 +17,7 @@ MTP block, 30 GDN, 256 experts top-8, 160M-row Engram):
 
 | | result |
 |---|---|
-| decode | **24.5-24.6 tok/s** (40.7-40.8 ms/step) after the shared-reduction fix; 32-token greedy text rebaselined (see below) |
+| decode | **23.7-24.6 tok/s** (40.7-42.3 ms/step; the low end is the same HEAD binary on a warm/loaded machine); 32-token greedy text rebaselined (see below) |
 | prefill | **96 tok/s** at chunk 128 (34.1 before the expert-major chunk dispatch) |
 | first token | **43 ms** after the one-shot warmup (was 60-63 ms) |
 | tests | **8,323 / 8,323 checks; all 190 groups pass** |

@@ -143,6 +143,22 @@ inline i64 par_small_width() {
     return v;
 }
 
+// Q4_K's prefill row tile (8, 32 or 64). The 8 path is the exact per-row chain;
+// 32/64 decode the weight block once per tile and are enabled by
+// KRK_CPU_Q4K_BATCH=1. KRK_CPU_Q4K_TILE is the A/B knob.
+inline i64 cpu_q4k_tile() {
+    static const i64 v = [] {
+        const char *b = std::getenv("KRK_CPU_Q4K_BATCH");
+        const bool batched = b && b[0] != '\0' && b[0] != '0';
+        const char *e = std::getenv("KRK_CPU_Q4K_TILE");
+        const long n = e ? std::atol(e) : (batched ? 32 : 8);
+        if (n == 8 || n == 32 || n == 64)
+            return static_cast<i64>(n);
+        return static_cast<i64>(batched ? 32 : 8);
+    }();
+    return v;
+}
+
 // Parallel-for over disjoint index ranges. `est_flops` gates pool use;
 // the serial fallback skips std::function construction entirely.
 template <class F>
@@ -1295,6 +1311,7 @@ public:
         std::vector<i32> xsq; // Q6_K: one sum per 4 codes
         std::vector<i32> xsx; // Q4_K family: sum(xq) per block
         const bool q6 = twt == DType::Q6_K;
+        const bool q4k = twt == DType::Q4_K;
         const bool q80 = twt == DType::Q8_0;
         const bool tq1 = twt == DType::TQ1_0;
         const bool ptq1 = twt == DType::PTQ1_0;
@@ -1405,6 +1422,18 @@ public:
                                       xsp + r * nb, n_in, n_in, nb, nb,
                                       of + r * n_cols + o, n_cols);
             };
+            auto dot32 = [&](const u8 *wr, i64 r, i64 o) {
+                if (q4k)
+                    dot_q4_K_q8_sx_x32(wr, xqp + r * n_in, xdp + r * nb,
+                                       xsp + r * nb, n_in, n_in, nb, nb,
+                                       of + r * n_cols + o, n_cols);
+            };
+            auto dot64 = [&](const u8 *wr, i64 r, i64 o) {
+                if (q4k)
+                    dot_q4_K_q8_sx_x64(wr, xqp + r * n_in, xdp + r * nb,
+                                       xsp + r * nb, n_in, n_in, nb, nb,
+                                       of + r * n_cols + o, n_cols);
+            };
             auto dot1 = [&](const u8 *wr, i64 r, i64 o) {
                 if (q3k) return dot_q3_K_q8(wr, xqp + r * n_in, xdp + r * nb, n_in);
                 if (q2k) return dot_q2_K_q8(wr, xqp + r * n_in, xdp + r * nb, n_in);
@@ -1466,7 +1495,18 @@ public:
                                 wb + static_cast<size_t>(o0) * row_bytes,
                                 row_bytes, o1 - o0, n_in, wsc.data());
                         }
-                        for (i64 r = 0; r < rows8; r += 8) {
+                        i64 r32 = 0;
+                        if (q4k && cpu_q4k_tile() >= 64)
+                            for (; r32 + 64 <= rows; r32 += 64)
+                                for (i64 o = o0; o < o1; o++)
+                                    dot64(wb + static_cast<size_t>(o) * row_bytes,
+                                          r32, o);
+                        if (q4k && cpu_q4k_tile() >= 32)
+                            for (; r32 + 32 <= rows; r32 += 32)
+                                for (i64 o = o0; o < o1; o++)
+                                    dot32(wb + static_cast<size_t>(o) * row_bytes,
+                                          r32, o);
+                        for (i64 r = r32; r < rows8; r += 8) {
                             // xsc is shared/hoisted (activation-only). The
                             // non-hoisted path would rebuild per (matrix,block,
                             // tile) and cost more than the gemm fallback; keep
@@ -1497,6 +1537,10 @@ public:
                 for (i64 o = b; o < e; o++) {
                     const u8 *wr = wb + static_cast<size_t>(o) * row_bytes;
                     i64 r = 0;
+                    if (q4k && cpu_q4k_tile() >= 64)
+                        for (; r + 64 <= rows; r += 64) dot64(wr, r, o);
+                    if (q4k && cpu_q4k_tile() >= 32)
+                        for (; r + 32 <= rows; r += 32) dot32(wr, r, o);
                     for (; r + 8 <= rows; r += 8) dot8(wr, r, o);
                     for (; r < rows; r++) of[r * n_cols + o] = dot1(wr, r, o);
                 }
@@ -1660,6 +1704,7 @@ public:
              wt == DType::Q2_K || wt == DType::Q3_K) &&
             n_in > 0 && (n_in % 256) == 0 && rows > 0 && vec_dot_int8()) {
             const bool q6 = wt == DType::Q6_K;
+            const bool q4k = wt == DType::Q4_K;
             const bool q80 = wt == DType::Q8_0;
             const bool tq1 = wt == DType::TQ1_0;
             const bool ptq1 = wt == DType::PTQ1_0;
@@ -1809,6 +1854,18 @@ public:
                                       xsp + r * nb, n_in, n_in, nb, nb,
                                       of + r * n_out + o, n_out);
             };
+            auto dot32 = [&](const u8 *wr, i64 r, i64 o) {
+                if (q4k)
+                    dot_q4_K_q8_sx_x32(wr, xqp + r * n_in, xdp + r * nb,
+                                       xsp + r * nb, n_in, n_in, nb, nb,
+                                       of + r * n_out + o, n_out);
+            };
+            auto dot64 = [&](const u8 *wr, i64 r, i64 o) {
+                if (q4k)
+                    dot_q4_K_q8_sx_x64(wr, xqp + r * n_in, xdp + r * nb,
+                                       xsp + r * nb, n_in, n_in, nb, nb,
+                                       of + r * n_out + o, n_out);
+            };
             auto dot1 = [&](const u8 *wr, i64 r, i64 o) {
                 if (q3k)
                     return dot_q3_K_q8(wr, xqp + r * n_in, xdp + r * nb, n_in);
@@ -1919,7 +1976,18 @@ public:
                                 wb + static_cast<size_t>(o0) * row_bytes,
                                 row_bytes, o1 - o0, n_in, wsc.data());
                         }
-                        for (i64 r = 0; r < rows8; r += 8) {
+                        i64 r32 = 0;
+                        if (q4k && cpu_q4k_tile() >= 64)
+                            for (; r32 + 64 <= rows; r32 += 64)
+                                for (i64 o = o0; o < o1; o++)
+                                    dot64(wb + static_cast<size_t>(o) * row_bytes,
+                                          r32, o);
+                        if (q4k && cpu_q4k_tile() >= 32)
+                            for (; r32 + 32 <= rows; r32 += 32)
+                                for (i64 o = o0; o < o1; o++)
+                                    dot32(wb + static_cast<size_t>(o) * row_bytes,
+                                          r32, o);
+                        for (i64 r = r32; r < rows8; r += 8) {
                             if (use_wsc && !xsc_hoist) {
                                 xsc_all.resize(static_cast<size_t>(8 * npair * 16));
                                 build_q8_0_xscales(xdp + r * nb, nb, 8, n_in,
@@ -1953,7 +2021,12 @@ public:
                 for (i64 o = b; o < e; o++) {
                     const u8 *wr = wb + static_cast<size_t>(o) * row_bytes;
                     i64 r = 0;
-                    // Eight rows share one decode of the weight block.
+                    // Q4_K decodes the block once for 64/32 rows; every other
+                    // format keeps the 8-row tile.
+                    if (q4k && cpu_q4k_tile() >= 64)
+                        for (; r + 64 <= rows; r += 64) dot64(wr, r, o);
+                    if (q4k && cpu_q4k_tile() >= 32)
+                        for (; r + 32 <= rows; r += 32) dot32(wr, r, o);
                     for (; r + 8 <= rows; r += 8) dot8(wr, r, o);
                     for (; r < rows; r++) of[r * n_out + o] = dot1(wr, r, o);
                 }
