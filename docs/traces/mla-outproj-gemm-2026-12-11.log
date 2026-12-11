@@ -1,0 +1,32 @@
+MLA output projection: 8x8 GEMM -- 2026-12-11
+
+Same treatment the absorb got: the latent vector for eight rows of one head is
+buffered (cvall), and mla_outproj_8x8 converts one f16 table row per dd and
+keeps eight row accumulators in YMM across the contracting loop, writing each
+output once. The per-unit form ran 128 dots of 512 per row (one horizontal
+reduce each) and re-read the table for every row.
+
+Measured, GLM-4.7-Flash CPU, 242-token prompt, KRK_KPROF:
+
+  component      before      after
+  mla_core       0.95 s      0.50-0.56 s   (-44%; its row now excludes the
+                                           projection, which is why the printed
+                                           GMAC/s rose)
+  mla_outproj    (inside)    0.27-0.28 s
+  mla_attn       1.21 s      1.11 s        (-8%)
+  prefill        36.8        37.3 (36.8 / 37.5 / 37.3)
+  decode         9.1         8.6-8.9 (within host noise)
+  text           unchanged
+  suite          8323/8323
+
+Two MLA items now done in the same idiom, both measured at the component:
+  absorb   0.353 -> 0.166 s
+  outproj  ~0.35 -> 0.27 s
+Remaining in mla_attn: mla_core 0.50-0.56 s = score + softmax + weighted sum,
+whose limit is the per-key horizontal reduction (the head-blocked restructure
+for that measured neutral).
+
+Against llama.cpp on the same file: 55.06 / 14.74 -> gap 1.48x prefill /
+1.71x decode. Against the community CPU-only 90.5 tok/s figure: not comparable
+without the model and quant (that run's model is not given), but it does show
+this class of hardware has more headroom than llama's 55 on some workload.

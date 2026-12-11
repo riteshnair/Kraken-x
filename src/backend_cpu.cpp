@@ -460,6 +460,35 @@ __attribute__((target("avx2,fma,f16c"))) inline void mla_absorb_8x8(
     }
 }
 
+// Output projection, 8 rows x one f16 table row at a time. The per-unit form
+// ran 128 dots of the 512-wide latent per row (a horizontal reduce each) and
+// re-read the head's table for every row; here the table row is converted once
+// per `dd`, eight row accumulators live in YMM across the contracting loop, and
+// each output is written once. Same treatment as mla_absorb_8x8.
+__attribute__((target("avx2,fma,f16c"))) inline void mla_outproj_8x8(
+    f32 *const out[8], const u16 *w, i64 vd, i64 kv, const f32 *const cv[8]) {
+    for (i64 dd = 0; dd < vd; dd++) {
+        __m256 acc[8];
+        for (int r = 0; r < 8; r++) acc[r] = _mm256_setzero_ps();
+        const u16 *wr = w + dd * kv;
+        for (i64 k0 = 0; k0 + 8 <= kv; k0 += 8) {
+            const __m256 wv = _mm256_cvtph_ps(_mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(wr + k0)));
+            for (int r = 0; r < 8; r++)
+                acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(cv[r] + k0), wv,
+                                         acc[r]);
+        }
+        for (int r = 0; r < 8; r++) {
+            __m128 lo = _mm256_castps256_ps128(acc[r]);
+            __m128 hi = _mm256_extractf128_ps(acc[r], 1);
+            lo = _mm_add_ps(lo, hi);
+            lo = _mm_hadd_ps(lo, lo);
+            lo = _mm_hadd_ps(lo, lo);
+            out[r][dd] = _mm_cvtss_f32(lo);
+        }
+    }
+}
+
 //
 // The obvious inner loop reloads q for each key, and that is the whole cost:
 // with 256-bit operands every FMA needs one load for k and one for q, so the
@@ -3832,6 +3861,7 @@ public:
 
         // (3) score, softmax, weighted sum, output projection.
         const i64 units = nt * nh;
+        std::vector<f32> cvall(static_cast<size_t>(nt * nh * kv));
         {
         KRK_KTIME_MAC("mla_core",
                       static_cast<f64>(units) *
@@ -3872,9 +3902,52 @@ public:
                             mla_axpy_f32(cv.data(), cbase + t * stride, kv,
                                          sc[static_cast<size_t>(t)] / sum);
                         f32 *oh = of + (r * nh + h) * vd;
-                        for (i64 dd = 0; dd < vd; dd++)
-                            oh[dd] = mla_dot_f16(cv.data(),
-                                                 w + (h * hv + nope + dd) * kv, kv);
+                        std::memcpy(cvall.data() + (r * nh + h) * kv,
+                                    cv.data(),
+                                    static_cast<size_t>(kv) * sizeof(f32));
+                        (void)oh;
+                    }
+                });
+        }
+
+        // (4) output projection, 8 rows of one head at a time. The per-unit form
+        // was 128 dots of the latent per row with the table re-read each row;
+        // measured 0.35 s of mla_core before the same treatment the absorb got.
+        {
+        KRK_KTIME_MAC("mla_outproj",
+                      static_cast<f64>(nt) * nh * vd * kv,
+                      isa_peak_gmacs(false));
+        par_for(nh * nrb, 1, 2.0 * static_cast<f64>(nt) * nh * vd * kv,
+                [&](i64 b, i64 e) {
+                    for (i64 task = b; task < e; task++) {
+                        const i64 h = task / nrb;
+                        const i64 r0 = (task - h * nrb) * rb;
+                        const i64 r1 = std::min(nt, r0 + rb);
+                        for (i64 rr = r0; rr < r1; rr += 8) {
+                            const i64 m = std::min<i64>(8, r1 - rr);
+                            if (m == 8 && (kv & 7) == 0) {
+                                f32 *o8[8];
+                                const f32 *c8[8];
+                                for (i64 i = 0; i < 8; i++) {
+                                    const i64 r = rr + i;
+                                    o8[i] = of + (r * nh + h) * vd;
+                                    c8[i] = cvall.data() + (r * nh + h) * kv;
+                                }
+                                mla_outproj_8x8(o8, w + (h * hv + nope) * kv,
+                                                vd, kv, c8);
+                            } else {
+                                for (i64 i = 0; i < m; i++) {
+                                    const i64 r = rr + i;
+                                    const f32 *c =
+                                        cvall.data() + (r * nh + h) * kv;
+                                    f32 *oh = of + (r * nh + h) * vd;
+                                    for (i64 dd = 0; dd < vd; dd++)
+                                        oh[dd] = mla_dot_f16(
+                                            c, w + (h * hv + nope + dd) * kv,
+                                            kv);
+                                }
+                            }
+                        }
                     }
                 });
         }
