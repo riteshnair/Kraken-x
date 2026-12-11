@@ -1,0 +1,48 @@
+MoE pool width: 8 participants -- measured 2026-12-11
+
+Box     AMD Ryzen 5 5600X, 6 cores / 12 logical; hardware_concurrency() = 12
+File    E:\GLM-4.7-Flash-Q4_K_M.gguf (deepseek2 MLA, 64 experts top-4)
+Binary  build-hip/kraken.exe --cpu, 242-token prompt, KRK_KPROF where noted
+
+WHY THE DEFAULT WAS WRONG HERE
+
+  par_pool.hpp documents the width curve and says "taking EVERY logical CPU is
+  the one choice it rules out for a bandwidth-bound kernel". But the unforced
+  path only caps on a HYBRID part (to n_fast) or when topology could not be
+  read (half the logical count). This box is non-hybrid with readable
+  topology, so it fell through to hc = hw = 12 -- every logical CPU.
+
+  Measured, one width per run, 242-token prefill:
+    threads   prefill tok/s   rN us/op   rN GMAC/s
+      4          31.6           663.2      221.2
+      6          34.4             -          -
+      7          32.5             -          -
+      8          36.3           580.3      252.8
+      9          35.1             -          -
+     10          35.0             -          -
+     12          24.4           780.4      188.0
+     16          10.6          2623.8       55.9
+
+  The cliff is 12: SMT siblings of the six physical cores collide on a small
+  bandwidth-bound kernel. 8 is the peak, which is exactly what the file's own
+  curve says.
+
+THE FIX AND WHY IT IS SCOPED TO MoE
+
+  engine.cpp, CPU MoE branch: if no --threads / KRK_THREADS was given,
+  Pool::get().set_workers(8). A dense model wants the wide pool for prefill:
+  the 1.5B measured 219 tok/s at 12 against 189 at 8, so a global cap costs the
+  dense arm 13%. The cap therefore applies to a CPU MoE run only.
+
+  Three runs each, after the change:
+    GLM-4.7-Flash CPU   prefill 34.4 / 34.9 / 35.2   decode 8.8 / 7.9 / 9.0
+    camne-1.5b --cpu-wide prefill 213.2 / 218.9      decode 25.3 / 25.8
+
+  Before the change: GLM 27.9-30.3 prefill / 7.0 decode (best observed 30.3);
+  1.5B 217-223 / 24.5. So GLM gains 18% prefill and 26% decode and the dense
+  arm is unchanged.
+
+  llama.cpp on the same files: GLM pp256 55.06 / tg8 14.74 (now 1.58x / 1.68x
+  behind, was 2.2x / 2.1x); 1.5B pp512 277.32 / tg32 33.47 (now 1.28x / 1.31x).
+
+Suite 8323/8323 with the change.

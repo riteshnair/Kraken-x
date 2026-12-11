@@ -7540,6 +7540,15 @@ bool Engine::configure_expert_cache(std::string *err) {
         // A positive explicit request remains a real bounded read-through tier.
         if (cfg_.expert_warm_mb <= 0) warm = 0;
         if (cfg_.expert_warmup < 0) cfg_.expert_warmup = 0;
+        // MoE expert GEMMs are small and bandwidth-bound, and the measured peak
+        // for that shape on this class of part is 8 participants. The pool's
+        // default on a non-hybrid part is EVERY logical CPU, which measured:
+        // GLM-4.7-Flash CPU, 242-token prompt, 8 threads 36.3 tok/s prefill and
+        // 9.0 decode against 12 threads 24.4 / 7.0 and 16 threads 10.6. A dense
+        // model wants the wide pool for prefill (the 1.5B reads 219 tok/s at 12
+        // against 189 at 8), so the cap is scoped to a CPU MoE run. An explicit
+        // --threads / KRK_THREADS still wins over this.
+        if (cfg_.threads <= 0) Pool::get().set_workers(8);
         // Read the experts where they already are. The mapping is host memory,
         // so a pool cell is a second copy of the routed set plus one memcpy per
         // expert per run. MEASURED, and it is NOT a speed win: prefill 25.3 vs

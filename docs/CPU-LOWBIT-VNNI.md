@@ -575,3 +575,18 @@ the same rate, which is the 2x. A single pass is already possible (the mapped
 arm) but its GEMM read at 1.4 GB/s, losing the gain -- so the next target is the
 GEMM's rate at 15 rows, not the fill. Trace:
 docs/traces/expert-bounce-set-2026-12-11.log.
+
+### The MoE pool width was every logical CPU; 8 is the peak
+
+`par_pool.hpp`'s own curve says taking every logical CPU is the one choice it
+rules out for a bandwidth-bound kernel, but the unforced path only capped on a
+hybrid part or when topology could not be read. On this non-hybrid 6C/12T Ryzen
+5 5600X that meant 12 threads. Measured on GLM-4.7-Flash CPU prefill: 8 threads
+**36.3** tok/s, 10 35.0, 12 24.4, 16 10.6. The CPU MoE branch now sets the pool
+to 8 when no --threads was given, scoped to MoE because a dense model wants the
+wide pool (1.5B: 219 at 12 against 189 at 8).
+
+After: GLM **34.9 prefill / 8.8 decode** (from 27.9 / 7.0, +18% / +26%);
+1.5B 216 / 25.6 (unchanged). Against llama 55.06/14.74 the GLM gap is 1.58x /
+1.68x, down from 2.2x / 2.1x. Suite 8323/8323. Trace:
+docs/traces/moe-pool-width-2026-12-11.log.
