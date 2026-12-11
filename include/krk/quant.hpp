@@ -334,6 +334,21 @@ void dot_q4_K_q8_k_x16(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
 void dot_q4_K_q8_k_x32(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
                        i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
                        i64 out_stride);
+// Same one-scale activation, per-16 sums for Q6_K's SIXTEEN-value scales.
+void quantize_q8_row_k16(const f32 *x, i64 n, i8 *xq, f32 *dx, i16 *bs16);
+// Q6_K with its int8 per-16 scales folded in int16 and the -32 bias taken from
+// the activation's per-16 sums: one f32 step per block, like the Q4_K tier.
+void dot_q6_K_q8_k_x8(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                      i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                      i64 out_stride);
+void dot_q6_K_q8_k_x16(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                       i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                       i64 out_stride);
+void dot_q6_K_q8_k_x32(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                       i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                       i64 out_stride);
+f32 dot_q6_K_q8_k_1(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                    i64 n);
 // One row, same sidecar. Used for the prefill tail (rows % 8) so the whole
 // Q4_K path reads one activation format.
 f32 dot_q4_K_q8_k_1(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,

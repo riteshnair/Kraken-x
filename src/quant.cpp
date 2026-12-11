@@ -2760,6 +2760,17 @@ KRK_TARGET_ATTR("avx2") inline i32 sum_i8_32(const i8 *p) {
     return _mm_cvtsi128_si32(lo);
 }
 
+// Sum of 16 int8. Q6_K's scale is per SIXTEEN values, so its `-32` bias term
+// needs the activation sums at that width, not the Q4_K per-32 one.
+KRK_TARGET_ATTR("avx2") inline i32 sum_i8_16(const i8 *p) {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+    const __m128i m = _mm_maddubs_epi16(_mm_set1_epi8(1), v);
+    const __m128i s = _mm_madd_epi16(m, _mm_set1_epi16(1));
+    __m128i t = _mm_hadd_epi32(s, s);
+    t = _mm_hadd_epi32(t, t);
+    return _mm_cvtsi128_si32(t);
+}
+
 // One weight row of Q4_K against one quantized activation row.
 //
 // The reduction is the whole design. A first version closed every 32-value
@@ -4232,8 +4243,8 @@ void quantize_q8_row(const f32 *x, i64 n, i8 *xq, f32 *dx) {
 // with both integer sums accumulated across all eight sub-blocks of the block
 // and only ONE f32 convert/multiply at the end. The per-32 variant cannot do
 // that because its dx changes per sub-block.
-void quantize_q8_row_k(const f32 *x, i64 n, i8 *xq, f32 *dx, i16 *bs) {
-#if defined(KRK_DOT_AVX2)
+KRK_TARGET_ATTR("avx2,fma") static void quantize_q8_row_k_impl(
+    const f32 *x, i64 n, i8 *xq, f32 *dx, i16 *sums, int grp) {
     const __m256 sign = _mm256_set1_ps(-0.0f);
     const __m256i lo32 = _mm256_set1_epi32(-127);
     const __m256i hi32 = _mm256_set1_epi32(127);
@@ -4260,11 +4271,33 @@ void quantize_q8_row_k(const f32 *x, i64 n, i8 *xq, f32 *dx, i16 *bs) {
             const __m128i p8 = _mm_packs_epi16(p16, p16);
             _mm_storel_epi64(reinterpret_cast<__m128i *>(xq + b + i), p8);
         }
-        for (i64 i = 0; i < 256; i += 32)
-            bs[(b + i) / 32] = static_cast<i16>(sum_i8_32(xq + b + i));
+        if (grp == 16) {
+            for (i64 i = 0; i < 256; i += 16)
+                sums[(b + i) / 16] =
+                    static_cast<i16>(sum_i8_16(xq + b + i));
+        } else {
+            for (i64 i = 0; i < 256; i += 32)
+                sums[(b + i) / 32] =
+                    static_cast<i16>(sum_i8_32(xq + b + i));
+        }
     }
+}
+
+void quantize_q8_row_k(const f32 *x, i64 n, i8 *xq, f32 *dx, i16 *bs) {
+#if defined(KRK_DOT_AVX2)
+    quantize_q8_row_k_impl(x, n, xq, dx, bs, 32);
 #else
     (void)x; (void)n; (void)xq; (void)dx; (void)bs;
+#endif
+}
+
+// Q6_K's scale is per 16 values, so its bias term needs per-16 sums. Same
+// quantizer, same one-scale-per-256 activation.
+void quantize_q8_row_k16(const f32 *x, i64 n, i8 *xq, f32 *dx, i16 *bs16) {
+#if defined(KRK_DOT_AVX2)
+    quantize_q8_row_k_impl(x, n, xq, dx, bs16, 16);
+#else
+    (void)x; (void)n; (void)xq; (void)dx; (void)bs16;
 #endif
 }
 
@@ -4427,6 +4460,150 @@ f32 dot_q4_K_q8_k_1(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
     return _mm_cvtss_f32(lo) - sub;
 #else
     (void)w; (void)xq; (void)dx; (void)bs; (void)n;
+    return 0.0f;
+#endif
+}
+
+// Sixteen/thirty-two activation rows against one Q6_K weight row, q8_k
+// sidecar. Q6_K stores w = d * sc_s * (q - 32) with the int8 scale per SIXTEEN
+// values, and x = dx * xi, so
+//     sum(w*x) = dx*d * ( sum_s sc_s * sum(q*xi) - 32 * sum_s sc_s * sum(xi) )
+// is two integer sums over the whole 256-value block: vpmaddubsw forms the
+// per-32 partial dots, vpmaddwd applies the two 16-value scales and folds them
+// into int32, and the bias is one vpmaddwd of the activation's per-16 sums
+// against the block's sixteen scales. No f32 convert per sub-block, no
+// per-four bias array, no widening.
+template <int ROWS>
+KRK_TARGET_ATTR("avx2,fma") static void dot_q6_K_q8_k_xR(
+    const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs16, i64 n,
+    i64 rstride, i64 dstride, i64 bstride, f32 *out, i64 out_stride) {
+    static_assert(ROWS == 8 || ROWS == 16 || ROWS == 32, "xR tile");
+    __m256 sum[ROWS];
+    f32 sub[ROWS];
+    for (int r = 0; r < ROWS; r++) {
+        sum[r] = _mm256_setzero_ps();
+        sub[r] = 0.0f;
+    }
+    for (i64 nb = 0; nb < n / 256; nb++, w += 210) {
+        const f32 d = fp16_to_fp32(static_cast<u16>(w[208] | (w[209] << 8)));
+        const __m256i scv16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(
+            reinterpret_cast<const __m128i *>(w + 192)));
+        __m256i qv[8];
+        __m256i scv[8];
+        for (int half = 0; half < 2; half++) {
+            const u8 *ql = w + half * 64;
+            const u8 *qh = w + 128 + half * 32;
+            const i8 *sc = reinterpret_cast<const i8 *>(w + 192 + half * 8);
+            const __m256i qhv = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(qh));
+            for (int g = 0; g < 4; g++) {
+                const int grp = half * 4 + g;
+                qv[grp] = q6_group(ql, qhv, g);
+                scv[grp] = _mm256_set_m128i(
+                    _mm_set1_epi16(static_cast<short>(sc[2 * g + 1])),
+                    _mm_set1_epi16(static_cast<short>(sc[2 * g + 0])));
+            }
+        }
+        for (int r = 0; r < ROWS; r++) {
+            const i8 *xr = xq + static_cast<i64>(r) * rstride + nb * 256;
+            __m256i a = _mm256_setzero_si256();
+            for (int grp = 0; grp < 8; grp++) {
+                const __m256i xv = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(xr + 32 * grp));
+                a = _mm256_add_epi32(
+                    a, _mm256_madd_epi16(
+                           _mm256_maddubs_epi16(qv[grp], xv), scv[grp]));
+            }
+            const __m256i bsv = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(
+                    bs16 + static_cast<i64>(r) * bstride + nb * 16));
+            const f32 dxr = dx[static_cast<i64>(r) * dstride + nb];
+            sum[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a),
+                                     _mm256_set1_ps(d * dxr), sum[r]);
+            sub[r] += d * dxr * 32.0f *
+                      static_cast<f32>(hsum8_i32(
+                          _mm256_madd_epi16(bsv, scv16)));
+        }
+    }
+    for (int r = 0; r < ROWS; r++) {
+        __m128 lo = _mm256_castps256_ps128(sum[r]);
+        __m128 hi = _mm256_extractf128_ps(sum[r], 1);
+        lo = _mm_add_ps(lo, hi);
+        lo = _mm_hadd_ps(lo, lo);
+        lo = _mm_hadd_ps(lo, lo);
+        out[static_cast<i64>(r) * out_stride] =
+            _mm_cvtss_f32(lo) - sub[r];
+    }
+}
+
+void dot_q6_K_q8_k_x8(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                      i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                      i64 out_stride) {
+    dot_q6_K_q8_k_xR<8>(w, xq, dx, bs, n, rstride, dstride, bstride, out,
+                        out_stride);
+}
+
+void dot_q6_K_q8_k_x16(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                       i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                       i64 out_stride) {
+    dot_q6_K_q8_k_xR<16>(w, xq, dx, bs, n, rstride, dstride, bstride, out,
+                         out_stride);
+}
+
+void dot_q6_K_q8_k_x32(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs,
+                       i64 n, i64 rstride, i64 dstride, i64 bstride, f32 *out,
+                       i64 out_stride) {
+    dot_q6_K_q8_k_xR<32>(w, xq, dx, bs, n, rstride, dstride, bstride, out,
+                         out_stride);
+}
+
+// The prefill tail, one row.
+f32 dot_q6_K_q8_k_1(const u8 *w, const i8 *xq, const f32 *dx, const i16 *bs16,
+                    i64 n) {
+#if defined(KRK_DOT_AVX2)
+    __m256 sum = _mm256_setzero_ps();
+    f32 sub = 0.0f;
+    for (i64 nb = 0; nb < n / 256; nb++, w += 210) {
+        const f32 d = fp16_to_fp32(static_cast<u16>(w[208] | (w[209] << 8)));
+        const __m256i scv16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(
+            reinterpret_cast<const __m128i *>(w + 192)));
+        __m256i acc = _mm256_setzero_si256();
+        for (int half = 0; half < 2; half++) {
+            const u8 *ql = w + half * 64;
+            const u8 *qh = w + 128 + half * 32;
+            const i8 *sc = reinterpret_cast<const i8 *>(w + 192 + half * 8);
+            const __m256i qhv = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(qh));
+            for (int g = 0; g < 4; g++) {
+                const __m256i q = q6_group(ql, qhv, g);
+                const __m256i scv = _mm256_set_m128i(
+                    _mm_set1_epi16(static_cast<short>(sc[2 * g + 1])),
+                    _mm_set1_epi16(static_cast<short>(sc[2 * g + 0])));
+                const __m256i xv = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(
+                        xq + nb * 256 + half * 128 + 32 * g));
+                acc = _mm256_add_epi32(
+                    acc, _mm256_madd_epi16(
+                             _mm256_maddubs_epi16(q, xv), scv));
+            }
+        }
+        const f32 dxr = dx[nb];
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc),
+                              _mm256_set1_ps(d * dxr), sum);
+        const __m256i bsv = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i *>(bs16 + nb * 16));
+        sub += d * dxr * 32.0f *
+               static_cast<f32>(hsum8_i32(
+                   _mm256_madd_epi16(bsv, scv16)));
+    }
+    __m128 lo = _mm256_castps256_ps128(sum);
+    __m128 hi = _mm256_extractf128_ps(sum, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    return _mm_cvtss_f32(lo) - sub;
+#else
+    (void)w; (void)xq; (void)dx; (void)bs16; (void)n;
     return 0.0f;
 #endif
 }

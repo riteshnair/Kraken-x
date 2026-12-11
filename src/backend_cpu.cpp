@@ -1366,22 +1366,29 @@ public:
         // Q4_K's q8_k tier: one scale per 256 values. Different arithmetic
         // order from the per-32 tier, so the exact chain stays the oracle.
         const bool kscale = q4k && cpu_q4k_kscale();
+        // The same activation format for Q6_K, with per-16 sums because its
+        // scale is per sixteen values. One switch drives both.
+        const bool kscale6 = q6 && cpu_q4k_kscale();
         std::vector<i8> xk;
         std::vector<f32> xdk;
         std::vector<i16> xbk;
-        if (q6) xsq.resize(static_cast<size_t>(rows * (n_in / 4)));
+        if (q6 && !kscale6) xsq.resize(static_cast<size_t>(rows * (n_in / 4)));
         else if (!kscale && !(q80 || tq1 || ptq1 || tq2 || i2s || pq2 || q20 || q20_64 || q2k || q3k))
             xsx.resize(static_cast<size_t>(rows * nb));
-        if (kscale) {
+        if (kscale || kscale6) {
             xk.resize(static_cast<size_t>(rows * n_in));
             xdk.resize(static_cast<size_t>(rows * nb));
-            xbk.resize(static_cast<size_t>(rows * nb * 8));
+            xbk.resize(static_cast<size_t>(rows * nb * (kscale6 ? 16 : 8)));
         }
         for (i64 r = 0; r < rows; r++) {
             if (kscale)
                 quantize_q8_row_k(xf + r * n_in, n_in, xk.data() + r * n_in,
                                   xdk.data() + r * nb,
                                   xbk.data() + r * nb * 8);
+            else if (kscale6)
+                quantize_q8_row_k16(xf + r * n_in, n_in, xk.data() + r * n_in,
+                                    xdk.data() + r * nb,
+                                    xbk.data() + r * nb * 16);
             else if (q6)
                 quantize_q8_row_sq4(xf + r * n_in, n_in, qx.data() + r * n_in,
                                     dx.data() + r * nb,
@@ -1474,6 +1481,11 @@ public:
                 else if (q80)
                     dot_q8_0_q8_x8(wr, xqp + r * n_in, xdp + r * nb, n_in, n_in, nb,
                                    of + r * n_cols + o, n_cols);
+                else if (kscale6)
+                    dot_q6_K_q8_k_x8(wr, xk.data() + r * n_in,
+                                     xdk.data() + r * nb,
+                                     xbk.data() + r * nb * 16, n_in, n_in, nb,
+                                     nb * 16, of + r * n_cols + o, n_cols);
                 else if (q6)
                     dot_q6_K_q8_sq4_x8(wr, xqp + r * n_in, xdp + r * nb,
                                        xs4p + r * nq4, n_in, n_in, nb, nq4,
@@ -1496,10 +1508,25 @@ public:
                                        of + r * n_cols + o, n_cols);
             };
             // The q8_k tile: kt rows share one weight-block read. kt=8 is the
-            // same kernel through dot8; 16/32 use the wider wrappers.
+            // same kernel through dot8; 16/32 use the wider wrappers. The two
+            // formats share the activation arrays and differ only in the
+            // sidecar stride (per-32 sums vs per-16).
             auto dotk = [&](i64 kt, const u8 *wr, i64 r, i64 o) {
                 const i8 *xr = xk.data() + r * n_in;
                 const f32 *xr_d = xdk.data() + r * nb;
+                if (kscale6) {
+                    const i16 *xr_b = xbk.data() + r * nb * 16;
+                    if (kt == 32)
+                        dot_q6_K_q8_k_x32(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                          nb * 16, of + r * n_cols + o, n_cols);
+                    else if (kt == 16)
+                        dot_q6_K_q8_k_x16(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                          nb * 16, of + r * n_cols + o, n_cols);
+                    else
+                        dot_q6_K_q8_k_x8(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                         nb * 16, of + r * n_cols + o, n_cols);
+                    return;
+                }
                 const i16 *xr_b = xbk.data() + r * nb * 8;
                 if (kt == 32)
                     dot_q4_K_q8_k_x32(wr, xr, xr_d, xr_b, n_in, n_in, nb,
@@ -1516,6 +1543,10 @@ public:
                     return dot_q4_K_q8_k_1(wr, xk.data() + r * n_in,
                                            xdk.data() + r * nb,
                                            xbk.data() + r * nb * 8, n_in);
+                if (kscale6)
+                    return dot_q6_K_q8_k_1(wr, xk.data() + r * n_in,
+                                           xdk.data() + r * nb,
+                                           xbk.data() + r * nb * 16, n_in);
                 if (q3k) return dot_q3_K_q8(wr, xqp + r * n_in, xdp + r * nb, n_in);
                 if (q2k) return dot_q2_K_q8(wr, xqp + r * n_in, xdp + r * nb, n_in);
                 if (tq1) return dot_tq1_0_q8(wr, xqp + r * n_in, xdp + r * nb, n_in);
@@ -1577,7 +1608,7 @@ public:
                                 row_bytes, o1 - o0, n_in, wsc.data());
                         }
                         i64 r32 = 0;
-                        if (kscale) {
+                        if (kscale || kscale6) {
                             const i64 kt = cpu_q4k_krows();
                             i64 r = 0;
                             for (; r + kt <= rows; r += kt)
@@ -1636,7 +1667,7 @@ public:
                 for (i64 o = b; o < e; o++) {
                     const u8 *wr = wb + static_cast<size_t>(o) * row_bytes;
                     i64 r = 0;
-                    if (kscale) {
+                    if (kscale || kscale6) {
                         const i64 kt = cpu_q4k_krows();
                         for (; r + kt <= rows; r += kt) dotk(kt, wr, r, o);
                         for (; r + 8 <= rows; r += 8) dotk(8, wr, r, o);
@@ -1836,6 +1867,11 @@ public:
             const bool none_aux = q80 || tq1 || ptq1 || tq2 || pq2 || q20 ||
                                   q20_64 || i2s || q2k || q3k;
             const i64 nb = n_in / 32;
+            // The q8_k tier, for the single-matrix calls (the projections that
+            // do not go through gemm_group). pre_qx means the caller already
+            // built the per-32 sidecars, which the q8_k kernels cannot read.
+            const bool kscale = q4k && cpu_q4k_kscale() && !pre_qx && !pre_xs;
+            const bool kscale6 = q6 && cpu_q4k_kscale() && !pre_qx && !pre_xs4;
             // Owned by the CALLING thread and captured by value below. These
             // were thread_local, which looks like a free optimisation and is a
             // null dereference: par_for runs the body on pool workers, and a
@@ -1856,12 +1892,30 @@ public:
             // Q4_K kernel reads it; Q6_K does not. Computing it here means it is
             // done once per GEMM call instead of once per weight row.
             const i64 nq4 = n_in / 4;
-            std::vector<i32> xs(pre_xs || q6 || none_aux ? 0 : static_cast<size_t>(rows * nb), 0);
+            std::vector<i32> xs(pre_xs || q6 || kscale || none_aux ? 0 : static_cast<size_t>(rows * nb), 0);
             // Q6_K's scale changes every 16 values and its bias is 32*sum(16),
             // so it needs its own array; Q4_K's is per 32. Only one is filled.
-            std::vector<i32> xs4(pre_xs4 || !q6 ? 0 : static_cast<size_t>(rows * nq4), 0);
+            std::vector<i32> xs4(pre_xs4 || !q6 || kscale6 ? 0 : static_cast<size_t>(rows * nq4), 0);
+            std::vector<i8> xk;
+            std::vector<f32> xdk;
+            std::vector<i16> xbk;
+            if (kscale || kscale6) {
+                xk.resize(static_cast<size_t>(rows * n_in));
+                xdk.resize(static_cast<size_t>(rows * nb));
+                xbk.resize(static_cast<size_t>(rows * nb * (kscale6 ? 16 : 8)));
+            }
             for (i64 r = 0; !pre_qx && r < rows; r++) {
-                if (none_aux)
+                if (kscale)
+                    quantize_q8_row_k(xf + r * n_in, n_in,
+                                      xk.data() + r * n_in,
+                                      xdk.data() + r * nb,
+                                      xbk.data() + r * nb * 8);
+                else if (kscale6)
+                    quantize_q8_row_k16(xf + r * n_in, n_in,
+                                        xk.data() + r * n_in,
+                                        xdk.data() + r * nb,
+                                        xbk.data() + r * nb * 16);
+                else if (none_aux)
                     // No sx[]: Q8_0's magnitude split is exact and the ternary
                     // formats have no bias term at all, so neither needs a
                     // per-block sum of the activation.
@@ -1877,8 +1931,8 @@ public:
                                        xq.data() + r * n_in, xd.data() + r * nb,
                                        xs.data() + r * nb);
             }
-            const i8 *xqp = pre_qx ? pre_qx : xq.data();
-            const f32 *xdp = pre_dx ? pre_dx : xd.data();
+            const i8 *xqp = pre_qx ? pre_qx : (kscale || kscale6 ? xk.data() : xq.data());
+            const f32 *xdp = pre_dx ? pre_dx : (kscale || kscale6 ? xdk.data() : xd.data());
             const i32 *xsp = pre_xs ? pre_xs : xs.data();
             const i32 *xs4p = pre_xs4 ? pre_xs4 : xs4.data();
             const u8 *wb = static_cast<const u8 *>(w);
@@ -1921,7 +1975,17 @@ public:
                               static_cast<f64>(n_out) * static_cast<f64>(n_in);
             const i64 rows8 = rows - rows % 8;
             auto dot8 = [&](const u8 *wr, i64 r, i64 o) {
-                if (q3k)
+                if (kscale)
+                    dot_q4_K_q8_k_x8(wr, xk.data() + r * n_in,
+                                     xdk.data() + r * nb,
+                                     xbk.data() + r * nb * 8, n_in, n_in, nb,
+                                     nb * 8, of + r * n_out + o, n_out);
+                else if (kscale6)
+                    dot_q6_K_q8_k_x8(wr, xk.data() + r * n_in,
+                                     xdk.data() + r * nb,
+                                     xbk.data() + r * nb * 16, n_in, n_in, nb,
+                                     nb * 16, of + r * n_out + o, n_out);
+                else if (q3k)
                     dot_q3_K_q8_x8(wr, xqp + r * n_in, xdp + r * nb, n_in,
                                    n_in, nb, of + r * n_out + o, n_out);
                 else if (q2k)
@@ -1972,7 +2036,42 @@ public:
                                        xsp + r * nb, n_in, n_in, nb, nb,
                                        of + r * n_out + o, n_out);
             };
+            auto dotk = [&](i64 kt, const u8 *wr, i64 r, i64 o) {
+                const i8 *xr = xk.data() + r * n_in;
+                const f32 *xr_d = xdk.data() + r * nb;
+                if (kscale6) {
+                    const i16 *xr_b = xbk.data() + r * nb * 16;
+                    if (kt == 32)
+                        dot_q6_K_q8_k_x32(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                          nb * 16, of + r * n_out + o, n_out);
+                    else if (kt == 16)
+                        dot_q6_K_q8_k_x16(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                          nb * 16, of + r * n_out + o, n_out);
+                    else
+                        dot_q6_K_q8_k_x8(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                         nb * 16, of + r * n_out + o, n_out);
+                    return;
+                }
+                const i16 *xr_b = xbk.data() + r * nb * 8;
+                if (kt == 32)
+                    dot_q4_K_q8_k_x32(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                      nb * 8, of + r * n_out + o, n_out);
+                else if (kt == 16)
+                    dot_q4_K_q8_k_x16(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                      nb * 8, of + r * n_out + o, n_out);
+                else
+                    dot_q4_K_q8_k_x8(wr, xr, xr_d, xr_b, n_in, n_in, nb,
+                                     nb * 8, of + r * n_out + o, n_out);
+            };
             auto dot1 = [&](const u8 *wr, i64 r, i64 o) {
+                if (kscale)
+                    return dot_q4_K_q8_k_1(wr, xk.data() + r * n_in,
+                                           xdk.data() + r * nb,
+                                           xbk.data() + r * nb * 8, n_in);
+                if (kscale6)
+                    return dot_q6_K_q8_k_1(wr, xk.data() + r * n_in,
+                                           xdk.data() + r * nb,
+                                           xbk.data() + r * nb * 16, n_in);
                 if (q3k)
                     return dot_q3_K_q8(wr, xqp + r * n_in, xdp + r * nb, n_in);
                 if (q2k)
@@ -2083,6 +2182,24 @@ public:
                                 row_bytes, o1 - o0, n_in, wsc.data());
                         }
                         i64 r32 = 0;
+                        if (kscale || kscale6) {
+                            const i64 kt = cpu_q4k_krows();
+                            i64 r = 0;
+                            for (; r + kt <= rows; r += kt)
+                                for (i64 o = o0; o < o1; o++)
+                                    dotk(kt, wb + static_cast<size_t>(o) * row_bytes,
+                                         r, o);
+                            for (; r + 8 <= rows; r += 8)
+                                for (i64 o = o0; o < o1; o++)
+                                    dotk(8, wb + static_cast<size_t>(o) * row_bytes,
+                                         r, o);
+                            for (; r < rows; r++)
+                                for (i64 o = o0; o < o1; o++)
+                                    of[r * n_out + o] =
+                                        dot1(wb + static_cast<size_t>(o) * row_bytes,
+                                             r, o);
+                            continue;
+                        }
                         if (q4k && cpu_q4k_tile() >= 64)
                             for (; r32 + 64 <= rows; r32 += 64)
                                 for (i64 o = o0; o < o1; o++)
@@ -2127,6 +2244,13 @@ public:
                 for (i64 o = b; o < e; o++) {
                     const u8 *wr = wb + static_cast<size_t>(o) * row_bytes;
                     i64 r = 0;
+                    if (kscale || kscale6) {
+                        const i64 kt = cpu_q4k_krows();
+                        for (; r + kt <= rows; r += kt) dotk(kt, wr, r, o);
+                        for (; r + 8 <= rows; r += 8) dotk(8, wr, r, o);
+                        for (; r < rows; r++) of[r * n_out + o] = dot1(wr, r, o);
+                        continue;
+                    }
                     // Q4_K decodes the block once for 64/32 rows; every other
                     // format keeps the 8-row tile.
                     if (q4k && cpu_q4k_tile() >= 64)

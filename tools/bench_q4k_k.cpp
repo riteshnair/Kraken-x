@@ -47,6 +47,8 @@ static int bench_group() {
     } shapes[] = {
         {"qkv   3 x 1536x1536", 1536, 1536, 3},
         {"o     1 x 1536x1536", 1536, 1536, 1},
+        {"kv    1 x 256x1536", 256, 1536, 1},
+        {"qkv4  4 x 1536x1536", 1536, 1536, 4},
         {"gate  2 x 8960x1536", 8960, 1536, 2},
         {"down  1 x 1536x8960", 1536, 8960, 1},
     };
@@ -78,6 +80,29 @@ static int bench_group() {
         std::printf("%s : %.2f ms  %.1f GMAC/s\n", s.name, best * 1e3,
                     flops / best / 1e9);
     }
+
+    // The per-matrix entry, which is what the engine uses for projections it
+    // does not group. Same weights, same rows, one matrix per call.
+    {
+        const i64 n_out = 8960, n_in = 1536;
+        const int nb = static_cast<int>(n_in / 256);
+        std::vector<uint8_t> w(static_cast<size_t>(n_out) * nb * 144);
+        fill_q4k(w, static_cast<int>(n_out) * nb);
+        std::vector<float> out(static_cast<size_t>(rows) * n_out);
+        std::vector<float> X(static_cast<size_t>(rows) * n_in);
+        for (auto &v : X) v = dist(rng);
+        double best = 1e9;
+        for (int rep = 0; rep < 3; rep++) {
+            const double t0 = now_s();
+            be->gemm(out.data(), X.data(), w.data(), DType::Q4_K, n_out, n_in,
+                     rows);
+            const double t1 = now_s();
+            best = std::min(best, t1 - t0);
+        }
+        const double flops = 2.0 * rows * n_out * n_in;
+        std::printf("gemm() gate 1 x 8960x1536 : %.2f ms  %.1f GMAC/s\n",
+                    best * 1e3, flops / best / 1e9);
+    }
     delete be;
     return 0;
 }
@@ -97,9 +122,72 @@ static void fill_q4k(std::vector<uint8_t> &w, int nblocks) {
     }
 }
 
+// Q6_K: ql[128], qh[64], scales[16] int8, d f16 at 208. Only d needs a valid
+// value; the scales are signed bytes by definition and the quants are 6-bit.
+static void fill_q6k(std::vector<uint8_t> &w, int nblocks) {
+    std::mt19937 rng(4321);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (int b = 0; b < nblocks; b++) {
+        uint8_t *p = w.data() + static_cast<size_t>(b) * 210;
+        for (int i = 0; i < 208; i++) p[i] = static_cast<uint8_t>(byte(rng));
+        p[208] = 0x00; p[209] = 0x22;   // d ~1.5e-5
+    }
+}
+
+// Q6_K q8_k oracle: the int16 scale fold against dequant_row dotted with the
+// dequantized activation under f64.
+static int bench_q6k() {
+    const int n_in = 1536;
+    const int nblocks = n_in / 256;
+    const int rows = 8;
+    std::vector<uint8_t> w(static_cast<size_t>(nblocks) * 210);
+    fill_q6k(w, nblocks);
+
+    std::mt19937 rng(99);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> xf(static_cast<size_t>(rows) * n_in);
+    for (auto &v : xf) v = dist(rng);
+    std::vector<int8_t> xq(static_cast<size_t>(rows) * n_in);
+    std::vector<float> dx(static_cast<size_t>(rows) * nblocks);
+    std::vector<int16_t> bs(static_cast<size_t>(rows) * nblocks * 16);
+    for (int r = 0; r < rows; r++)
+        quantize_q8_row_k16(xf.data() + static_cast<size_t>(r) * n_in, n_in,
+                            xq.data() + static_cast<size_t>(r) * n_in,
+                            dx.data() + static_cast<size_t>(r) * nblocks,
+                            bs.data() + static_cast<size_t>(r) * nblocks * 16);
+
+    std::vector<float> got(static_cast<size_t>(rows) * 3, 0.0f);
+    dot_q6_K_q8_k_x8(w.data(), xq.data(), dx.data(), bs.data(), n_in, n_in,
+                     nblocks, nblocks * 16, got.data() + 1, 3);
+
+    std::vector<float> wf(n_in);
+    dequant_row(DType::Q6_K, w.data(), wf.data(), n_in);
+    double worst = 0.0;
+    for (int r = 0; r < rows; r++) {
+        double ref = 0.0;
+        for (int i = 0; i < n_in; i++) {
+            const int blk = i / 256;
+            ref += static_cast<double>(wf[i]) *
+                   (static_cast<double>(dx[static_cast<size_t>(r) * nblocks + blk]) *
+                    static_cast<double>(xq[static_cast<size_t>(r) * n_in + i]));
+        }
+        const double g = got[r * 3 + 1];
+        const double rel = std::fabs(g - ref) / std::max(1e-30, std::fabs(ref));
+        if (rel > worst) worst = rel;
+        std::printf("  q6 r%d ref=%.9g got=%.9g rel=%.3g\n", r, ref, g, rel);
+    }
+    std::printf("q6k_k correctness: worst relative %.3g\n", worst);
+    if (worst > 2e-5) {
+        std::printf("FAIL: Q6_K kernel does not reproduce the dequantized dot\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (std::getenv("KRK_BENCH_GROUP")) return bench_group();
+    if (std::getenv("KRK_BENCH_Q6K")) return bench_q6k();
     const int n_in = 1536;             // 1.5B hidden
     const int nblocks = n_in / 256;
     const int rows = 8;

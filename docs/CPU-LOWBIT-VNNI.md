@@ -212,3 +212,38 @@ shape the Q4_K tier just fixed.
 Suite: **8,323/8,323**. Traces: `docs/traces/q4k-k-kernel-2026-12-11.log`,
 `q4k-k-group-2026-12-11.log`, `camne-q4k-k-attn-2026-12-11.log`,
 `tests-8323-2026-12-11.log`, `llama-cpu-camne-2026-12-11.log`.
+
+### Q6_K: the same fold, with the per-16 bias
+
+Q6_K stores `w = d * sc_s * (q - 32)` with the int8 scale per SIXTEEN values.
+The q8_k activation makes both sums integer for the whole block:
+
+    sum(w*x) = dx*d * ( sum_s sc_s * sum(q*xi) - 32 * sum_s sc_s * sum(xi) )
+
+`quantize_q8_row_k16` is the same one-scale quantizer with per-16 sums, and
+`dot_q6_K_q8_k_x8/x16/x32` folds the two 16-value scales into `vpmaddwd`, takes
+the bias from one `vpmaddwd` of those sums against the block's sixteen scales,
+and pays one f32 convert per block. The old kernel converted and FMA'd every
+32 values with a per-four biased-sum array.
+
+| Q6_K | before | after |
+|---|---:|---:|
+| model `gemm_q6k_rN` (28 calls, 505 tokens) | 1.03 s | **0.48 s** |
+| same, GMAC/s | 97 | **205** |
+| kernel vs `dequant_row` oracle (f64) | - | **4.65e-7** |
+
+The single-matrix `gemm_base` path took the tier as well, which also pulled the
+Q4_K projections that do not go through `gemm_group` onto it: model
+`gemm_q4k_i8_rN` 2.86 s -> **2.33 s** on the same run.
+
+The 1.5B Q4_K_M, 505-token prompt, three runs: **148.6 / 149.7 / 150.2 tok/s**
+(one earlier run 152.2). Prefill is now **~2x the 73.2 tok/s** this document
+started from, and llama.cpp CPU `pp512` on the same box is 277.3, so this is
+**1.85x behind** (was 3.8x). The prefill breakdown is Q4_K 2.27-2.33 s, Q6_K
+0.48-0.50 s, attention 0.22 s, kv append 0.15 s, everything else ~0.2 s.
+
+What is left is Q4_K instruction count, not f32 epilogue: the next lever is
+the eight-output-column repack (one `vpmaddwd` per two 32-value sub-blocks
+instead of one per sub-block, and one activation load feeding eight columns),
+which is what llama.cpp's `q4_Kx8` layout buys. The suite is 8,323/8,323;
+traces alongside the ones above.
