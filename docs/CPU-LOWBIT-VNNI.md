@@ -652,3 +652,20 @@ Reverted; the tree is back at b4bebea and the suite stays 8323/8323. The host
 went noisy during the A/B (the reverted binary then read 28.2 / 30.6), which is
 why the component number, not the end-to-end, decides. Trace:
 docs/traces/q4k-tail-tile-2026-12-11.log.
+
+### Q4_K tile budget measured; the min-term chain was 22% and is now folded
+
+A component-removal microbench of one 16-row tile (`KRK_BENCH_TILE=1`,
+300000 iterations) priced the two suspects: removing the **min-term chain**
+saves 99.7 of 449.7 ns (22%), removing the eight scalar `get_scale_min_k4`
+unpacks saves 24.8 ns (5.7%). The min chain dominates, so it was the one to
+change: `dot_q4_K_q8_k_xR` now accumulates it in four f32 lanes, folding the
+per-block scalar with one fma and reducing once per row at the end of the tile
+instead of paying two serial hadds per row per block.
+
+The tile is **449.74 -> 426.59 ns (-5.1%)**, the oracle holds at
+3.69e-07 relative (limit 2e-5), and the suite is **8323/8323**. End-to-end
+is recorded as inconclusive: 29.8 / 30.9 / 31.1 prefill and 8.0 / 7.6 / 8.1
+decode on a host whose own re-runs of one binary span 28-35 tok/s today, so it
+cannot resolve 5%. The dot itself is now 73% of the tile. Trace:
+docs/traces/q4k-tile-budget-2026-12-11.log.

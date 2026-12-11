@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstring>
 #include <atomic>
+#include <functional>
+#include <immintrin.h>
 #include <random>
 #include <thread>
 #include <vector>
@@ -306,8 +308,155 @@ static int bench_q6k() {
     return 0;
 }
 
+// ---- one 16-row tile, component budget ----------------------------------
+// The expert GEMM calls dot_q4_K_q8_k_x16 once per output row with 16
+// activation rows, so this tile IS the kernel for a routed group. Each variant
+// below removes exactly one suspect; the difference is that part's budget:
+//   * the eight scalar get_scale_min_k4 unpacks per 256-value block;
+//   * the per-row min-term chain (madd, two hadds, cvt, f32 add).
+static inline void gsm_k4_ref(int j, const uint8_t *q, uint8_t *a, uint8_t *b) {
+    if (j < 4) {
+        *a = q[j] & 63;
+        *b = q[j + 4] & 63;
+    } else {
+        *a = static_cast<uint8_t>((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+        *b = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+template <bool DO_UNPACK, bool DO_MIN>
+static __attribute__((target("avx2,fma"))) void tile_variant(
+    const uint8_t *w, const int8_t *xq, const float *dx, const int16_t *bs,
+    int n, float *out) {
+    const __m256i kLo = _mm256_set1_epi8(0x0F);
+    __m256 sum[16];
+    float sub[16];
+    for (int r = 0; r < 16; r++) {
+        sum[r] = _mm256_setzero_ps();
+        sub[r] = 0.0f;
+    }
+    const int nb_total = n / 256;
+    for (int nb = 0; nb < nb_total; nb++, w += 144) {
+        const float d = fp16_to_fp32(static_cast<uint16_t>(w[0] | (w[1] << 8)));
+        const float dmin =
+            fp16_to_fp32(static_cast<uint16_t>(w[2] | (w[3] << 8)));
+        const uint8_t *sc = w + 4;
+        const uint8_t *qs = w + 16;
+        __m256i ss[8];
+        uint8_t m8[8];
+        for (int s = 0; s < 8; s++) {
+            uint8_t a, b;
+            if (DO_UNPACK) {
+                gsm_k4_ref(s, sc, &a, &b);
+            } else {
+                a = 16;
+                b = 8;
+            }
+            ss[s] = _mm256_set1_epi16(static_cast<short>(a));
+            m8[s] = b;
+        }
+        const __m128i mins = _mm256_castsi256_si128(
+            _mm256_cvtepu8_epi16(_mm_loadl_epi64(
+                reinterpret_cast<const __m128i *>(m8))));
+        __m256i qv[8];
+        for (int g = 0; g < 4; g++) {
+            const __m256i qb = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(qs + 32 * g));
+            qv[2 * g] = _mm256_and_si256(qb, kLo);
+            qv[2 * g + 1] = _mm256_and_si256(_mm256_srli_epi16(qb, 4), kLo);
+        }
+        for (int r = 0; r < 16; r++) {
+            const int8_t *xr = xq + static_cast<long long>(r) * n + nb * 256;
+            __m256i a = _mm256_setzero_si256();
+            for (int s = 0; s < 8; s++) {
+                const __m256i xv = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(xr + 32 * s));
+                a = _mm256_add_epi32(
+                    a, _mm256_madd_epi16(_mm256_maddubs_epi16(qv[s], xv),
+                                         ss[s]));
+            }
+            const float dxr =
+                dx[static_cast<long long>(r) * nb_total + nb];
+            sum[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a),
+                                     _mm256_set1_ps(d * dxr), sum[r]);
+            if (DO_MIN) {
+                const __m128i bsv = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i *>(
+                        bs + static_cast<long long>(r) * nb_total * 8 + nb * 8));
+                __m128i mi = _mm_madd_epi16(bsv, mins);
+                mi = _mm_hadd_epi32(mi, mi);
+                mi = _mm_hadd_epi32(mi, mi);
+                sub[r] += dmin * dxr * static_cast<float>(_mm_cvtsi128_si32(mi));
+            }
+        }
+    }
+    for (int r = 0; r < 16; r++) {
+        __m128 lo = _mm256_castps256_ps128(sum[r]);
+        __m128 hi = _mm256_extractf128_ps(sum[r], 1);
+        lo = _mm_add_ps(lo, hi);
+        lo = _mm_hadd_ps(lo, lo);
+        lo = _mm_hadd_ps(lo, lo);
+        out[r] = _mm_cvtss_f32(lo) - sub[r];
+    }
+}
+
+static int bench_tile() {
+    const int n_in = 2048; // the GLM-4.7 expert matrix inner dimension
+    const int nblocks = n_in / 256;
+    std::vector<uint8_t> w(static_cast<size_t>(nblocks) * 144);
+    fill_q4k(w, nblocks);
+    std::mt19937 rng(3);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> xf(static_cast<size_t>(16) * n_in);
+    for (auto &v : xf) v = dist(rng);
+    std::vector<int8_t> xq(static_cast<size_t>(16) * n_in);
+    std::vector<float> dx(static_cast<size_t>(16) * nblocks);
+    std::vector<int16_t> bs(static_cast<size_t>(16) * nblocks * 8);
+    for (int r = 0; r < 16; r++)
+        quantize_q8_row_k(xf.data() + static_cast<size_t>(r) * n_in, n_in,
+                          xq.data() + static_cast<size_t>(r) * n_in,
+                          dx.data() + static_cast<size_t>(r) * nblocks,
+                          bs.data() + static_cast<size_t>(r) * nblocks * 8);
+    std::vector<float> out(16);
+    const int iters = 300000;
+    float sink = 0.0f;
+    auto run = [&](const char *name, const std::function<void()> &fn) {
+        const double t0 = now_s();
+        for (int i = 0; i < iters; i++) fn();
+        const double dt = now_s() - t0;
+        sink += out[0];
+        std::printf("  %-20s %8.2f ns/tile  %6.1f GMAC/s/tile\n", name,
+                    dt / iters * 1e9,
+                    16.0 * n_in / (dt / iters) / 1e9);
+    };
+    std::printf("one 16-row Q4_K tile, n=%d, %d blocks (sink %.3g)\n", n_in,
+                nblocks, sink);
+    run("shipped x16", [&] {
+        dot_q4_K_q8_k_x16(w.data(), xq.data(), dx.data(), bs.data(), n_in,
+                          n_in, nblocks, nblocks * 8, out.data(), 1);
+    });
+    run("local full", [&] {
+        tile_variant<true, true>(w.data(), xq.data(), dx.data(), bs.data(),
+                                 n_in, out.data());
+    });
+    run("no min chain", [&] {
+        tile_variant<true, false>(w.data(), xq.data(), dx.data(), bs.data(),
+                                  n_in, out.data());
+    });
+    run("no scale unpack", [&] {
+        tile_variant<false, true>(w.data(), xq.data(), dx.data(), bs.data(),
+                                  n_in, out.data());
+    });
+    run("neither", [&] {
+        tile_variant<false, false>(w.data(), xq.data(), dx.data(), bs.data(),
+                                   n_in, out.data());
+    });
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (std::getenv("KRK_BENCH_TILE")) return bench_tile();
     if (std::getenv("KRK_BENCH_GROUP")) return bench_group();
     if (std::getenv("KRK_BENCH_Q6K")) return bench_q6k();
     if (std::getenv("KRK_BENCH_Q4KX8")) return bench_q4kx8();

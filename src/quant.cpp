@@ -4321,10 +4321,18 @@ KRK_TARGET_ATTR("avx2,fma") static void dot_q4_K_q8_k_xR(
     static_assert(ROWS == 8 || ROWS == 16 || ROWS == 32, "xR tile");
     const __m256i kLo = _mm256_set1_epi8(0x0F);
     __m256 sum[ROWS];
-    f32 sub[ROWS];
+    // The min term accumulated in FOUR f32 LANES, not one scalar: the scalar
+    // form paid two serial hadds per row per 256-value block (measured 99.7 ns
+    // of a 449.7 ns tile, 22%, against 24.8 ns for the eight scale unpacks).
+    // Keeping the madd's four int32 partial sums as lanes and folding the
+    // per-block scalar in with ONE fma removes both hadds from the block loop;
+    // the horizontal reduce happens once per row at the end of the tile. The
+    // lane order changes the last bits, which this tier already allows (the
+    // exact oracle is KRK_CPU_DOT_EXACT=1; the bench holds it to 2e-5).
+    __m128 subv[ROWS];
     for (int r = 0; r < ROWS; r++) {
         sum[r] = _mm256_setzero_ps();
-        sub[r] = 0.0f;
+        subv[r] = _mm_setzero_ps();
     }
     for (i64 nb = 0; nb < n / 256; nb++, w += 144) {
         const f32 d = fp16_to_fp32(static_cast<u16>(w[0] | (w[1] << 8)));
@@ -4365,10 +4373,9 @@ KRK_TARGET_ATTR("avx2,fma") static void dot_q4_K_q8_k_xR(
             const __m128i bsv = _mm_loadu_si128(
                 reinterpret_cast<const __m128i *>(
                     bs + static_cast<i64>(r) * bstride + nb * 8));
-            __m128i mi = _mm_madd_epi16(bsv, mins);
-            mi = _mm_hadd_epi32(mi, mi);
-            mi = _mm_hadd_epi32(mi, mi);
-            sub[r] += dmin * dxr * static_cast<f32>(_mm_cvtsi128_si32(mi));
+            subv[r] = _mm_fmadd_ps(
+                _mm_cvtepi32_ps(_mm_madd_epi16(bsv, mins)),
+                _mm_set1_ps(dmin * dxr), subv[r]);
         }
     }
     for (int r = 0; r < ROWS; r++) {
@@ -4377,8 +4384,10 @@ KRK_TARGET_ATTR("avx2,fma") static void dot_q4_K_q8_k_xR(
         lo = _mm_add_ps(lo, hi);
         lo = _mm_hadd_ps(lo, lo);
         lo = _mm_hadd_ps(lo, lo);
+        __m128 sv = _mm_hadd_ps(subv[r], subv[r]);
+        sv = _mm_hadd_ps(sv, sv);
         out[static_cast<i64>(r) * out_stride] =
-            _mm_cvtss_f32(lo) - sub[r];
+            _mm_cvtss_f32(lo) - _mm_cvtss_f32(sv);
     }
 }
 

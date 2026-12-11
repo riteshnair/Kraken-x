@@ -1,0 +1,38 @@
+Q4_K tile budget + min-term lane fold -- measured 2026-12-11
+
+Microbench: tools/bench_q4k_k.cpp, KRK_BENCH_TILE=1. One 16-row tile at the
+GLM-4.7 expert shape (n=2048, 8 blocks of 256), 300000 iterations, single
+thread, -O3. The shipped kernel is compared against a local copy with exactly
+one component removed, so each delta is that component's budget.
+
+  variant              ns/tile   delta vs local full
+  shipped x16           449.74    (control)
+  local full            434.88    --
+  no min chain          335.14    -99.74 ns  (22%)
+  no scale unpack       410.11    -24.77 ns  (5.7%)
+  neither               309.78    -125.10 ns
+
+So the per-row min-term chain dominates the removable part and the eight
+scalar get_scale_min_k4 unpacks are minor. (The "no min chain" delta includes
+the bs load, not only the two hadds.)
+
+CHANGE (quant.cpp, dot_q4_K_q8_k_xR): the min term is accumulated in FOUR f32
+lanes instead of one scalar. The two serial hadds leave the per-block loop; the
+per-block scalar (dmin * dxr) is folded in with one fma, and the horizontal
+reduce happens once per row at the end of the tile.
+
+  shipped x16 after     426.59 ns/tile    -23.15 ns (-5.1%)
+  oracle                worst relative 3.69e-07   (limit 2e-5)
+  suite                 8323/8323
+
+End-to-end, GLM-4.7-Flash CPU, 242-token prompt, three runs: 29.8 / 30.9 /
+31.1 prefill, 8.0 / 7.6 / 8.1 decode. The host is in its noisy phase (the same
+binary family measured 34.9 earlier today and 28.2-30.6 on the reverted binary
+minutes before), so the end-to-end numbers cannot resolve a 5% kernel change.
+The evidence for the change is the microbench and the oracle, which are
+deterministic; the end-to-end is recorded as inconclusive, not as a gain.
+
+What is left in the tile: the dot itself is 309.78 ns of the 426.59 (73%), i.e.
+8 blocks x 16 rows x (8 maddubs + 8 madd + loads). That is instruction-bound at
+~1.4 ns per (row, block), and the next step there is the nibble unpack or a
+wider dot, not the epilogue.
