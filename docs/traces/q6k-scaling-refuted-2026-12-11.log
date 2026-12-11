@@ -1,0 +1,31 @@
+Q6_K thread scaling: nc and the serial quantiser both refuted -- 2026-12-11
+
+The 1.5B's q6k_rN is 225.7 GMAC/s against q4k_rN's 422.7 while the single-thread
+tiles are 69.3 vs 78.2 (11%), so it scales 3.3x against 5.4x. Two candidate
+causes were tested:
+
+1. COLUMN-BLOCK GRANULARITY. KRK_CPU_GEMM_NC on the 1.5B prefill:
+     nc=16  q6k 241.3  q4k 416.7  prefill 229.0
+     nc=24  q6k 233.3  q4k 419.0  prefill 227.0
+     nc=32  q6k 239.3  q4k 413.6  prefill 223.6
+     nc=64  q6k 235.7  q4k 417.3  prefill 226.0
+   No trend. REFUTED.
+
+2. SERIAL ACTIVATION QUANTISATION. backend_cpu.cpp quantised the whole
+   activation (or r, xf -> xk/xdk/xbk) on one thread before the parallel
+   GEMM. For a Q6_K matrix that is 505 rows x 8960 values, and it was wrapped
+   in par_for (rows are disjoint). Measured:
+     q6k_rN 235.7 -> 230.6, q4k_rN 417.3 -> 397.1, prefill 226.0 -> 215.3
+   Worse. The quantiser costs ~1 ms per matrix (not the 7-13 ms estimated) and
+   the barrier plus the extra contention on 8 threads costs more than it saves.
+   REVERTED.
+
+So neither granularity nor the quantiser explains 3.3x against 5.4x. What is
+left is attribution, not another guess: the component row aggregates 28 Q6_K
+matrices and 168 Q4_K matrices over different shapes, and the scaling figure
+compares those aggregates. The next step is to print the (n_in, n_out, rows,
+ms) of each q6k_rN call for one prefill, so the slow shape is named before any
+code moves. The single-thread tile (69.3) and every width (66.0/69.3/70.8) are
+already measured, so the kernel itself is not the suspect.
+
+Suite unchanged (reverted): 8323/8323 at 2a3ac43.
