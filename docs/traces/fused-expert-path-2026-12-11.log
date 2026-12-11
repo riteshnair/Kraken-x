@@ -1,0 +1,31 @@
+Fused single-pass expert path at the MoE width -- measured 2026-12-11
+
+File    E:\GLM-4.7-Flash-Q4_K_M.gguf (deepseek2 MLA / llama.cpp's glm-dsa graph)
+Binary  build-hip/kraken.exe --cpu, 242-token prompt, --max-tokens 8
+Baseline (pool, MoE width 8): 34.9 prefill / 8.8 decode, rN 580.3 us/op
+
+The single-pass shape is the mapped arm: the GEMM reads the GGUF mapping in
+place, so there is no pool cell and no separate copy. Measured at the same
+8-thread MoE width:
+
+  arm                          prefill      decode    rN us/op   rN GMAC/s
+  pool (default)               34.9         8.8       580.3      252.8
+  mapped (KRK_EXPERT_MAPPED=1) 27.2-27.5    8.0-8.2  1107.4-1107.7  131.9
+  mapped + --expert-warm-prefetch 1
+                               27.5         8.2      1107.4      131.9
+
+The fused path LOSES by 21% prefill despite moving 10.6 GiB less: reading the
+same 1.77 MiB slice from the 16 GiB mapping costs 1.91x what reading it from a
+recycled pool cell costs. Private RAM 9932 MiB against 20474, so it remains the
+memory-trade arm.
+
+The prefetch arm did not test what it was meant to: the log reports
+"held (0 MiB, 0 MiB prefetched)", i.e. --expert-warm-prefetch is a no-op under
+the mapping policy (there is no WARM tier to fill). The page-fault hypothesis
+for the mapping's 1.91x is therefore still UNTESTED; prefaulting the next
+layer's slices under the mapping policy (touch_layer) is the next experiment,
+not a conclusion.
+
+What is established: no fused variant tried so far removes the second pass and
+keeps the pool's read rate. The pool (copy into a recycled cell, GEMM from it)
+is the best expert path measured on this box.

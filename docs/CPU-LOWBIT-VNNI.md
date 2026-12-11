@@ -608,3 +608,16 @@ i.e. the MLA graph, exported with `general.architecture=deepseek2`. It runs:
 suite 8323/8323. So the GLM 4.7 model is validated through the lite MLA path;
 the GQA `glm4moe` export is a different graph that this file does not
 exercise. Recorded in the support matrix.
+
+### The fused single-pass expert path at the MoE width: it loses
+
+The mapped arm is the single-pass shape (GEMM reads the GGUF mapping in place,
+no pool cell, no copy). At the same 8-thread MoE width: **27.2-27.5 prefill /
+8.0-8.2 decode**, `gemm_q4k_i8_rN` **1107.4 us/op** against the pool's 580.3,
+despite moving 10.6 GiB less and holding private RAM at 9932 MiB vs 20474.
+`--expert-warm-prefetch 1` on top changed nothing and reports "0 MiB
+prefetched" -- it is a no-op under the mapping policy, so the page-fault
+explanation for the mapping's 1.91x read cost remains untested. No fused
+variant tried removes the second pass and keeps the pool's read rate; the pool
+is the best expert path measured. Trace:
+docs/traces/fused-expert-path-2026-12-11.log.
