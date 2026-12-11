@@ -1,0 +1,68 @@
+Q4_K repack on expert pool cells + expert-pool sizing -- measured 2026-12-11
+
+File      E:\GLM-4.7-Flash-Q4_K_M.gguf  (16.88 GiB; routed experts 15.99 GiB)
+Schema    deepseek2 MLA lite, 47 layers, 64 experts top-4, Q4_K_M
+Binary    build-hip/kraken.exe --cpu, 242-token prompt, --ctx 512 --chunk 256
+
+1. THE REPACK CACHE WAS THRASHING THE EXPERTS
+
+  gemm_q4k_repack() caches one repacked copy per WEIGHT POINTER. Dense weights
+  live at the file mapping address for the whole run, so the entry amortises
+  (measured on the 1.5B Q4_K: 3.89 -> 2.33 s). Expert weights live in recycled
+  pool cells: the cell for layer L's expert e is reused by a different expert
+  of the same shape, so the pointer-keyed entry is (a) stale -- nothing ever
+  invalidated rp_ -- and (b) paid for every use.
+
+  A/B on the 242-token prompt, --max-tokens 8:
+    KRK_CPU_Q4K_REPACK=1   gemm_q4k_i8_rN 1196.7 us/op 122.0 GMAC/s
+    KRK_CPU_Q4K_REPACK=0   gemm_q4k_i8_rN  790.1 us/op 184.6 GMAC/s
+    KRK_CPU_Q4K_REPACK=1   gemm_q4k_i8_r1  258.9 us/op  13.3 GMAC/s
+    KRK_CPU_Q4K_REPACK=0   gemm_q4k_i8_r1  155.7 us/op  22.1 GMAC/s
+  and end to end 22.0/5.9 -> 25.6/6.7 tok/s.
+
+  Fix: CpuBackend tracks every cell it hands out (pool_cells_, live or free,
+  exact rather than an address range) and gemm_q4k_repack() refuses a pooled
+  pointer. Dense weights keep the repack.
+
+  After the fix, same prompt, three runs:
+    prefill 22.2 / 27.6 / 25.2 tok/s   (median 25.2, was 22.0)
+    decode   6.9 /  7.0 /  7.2 tok/s   (median  7.0, was  5.9)
+    rN 754.9 us/op at 194.3 GMAC/s, r1 192.4 us/op at 17.9 GMAC/s
+  Suite 8323/8323.
+
+2. POOL SIZE: "active + 20%" IS TRUE PER TOKEN, NOT PER WINDOW
+
+  Question: does the CPU expert pool need to hold the whole routed set? A
+  token reads 4 of 64 experts (6.25%) plus the shared path, so a small hot
+  pool should be enough if experts stay in place.
+
+  Measured, 242-token prompt + 32 decode tokens, only --expert-cache-mb varies:
+    pool MiB   prefill    decode    HOT      COLD
+      2048      24.3       3.9      30.7%    5385
+      4096      23.1       4.7      48.5%    4006
+      8192      25.9       5.5      66.4%    2611
+     15993      25.2       6.5      74.3%    2000
+  Prefill does not care (the first pass touches every expert anyway); decode
+  scales with the pool, so the pool is holding exactly what decode reuses.
+
+  With 160 decode tokens the difference is not noise and does not converge:
+    pool 4096    decode 4.5 tok/s, HOT 63.5%, 31324 acquires
+    pool 15993   decode 6.4 tok/s, HOT 93.2%, 31324 acquires, 2138 COLD
+  The 160-token reuse window touches ~2138 experts ~= 11.3 GiB, about 70% of
+  the routed set. Active+20% holds for ONE token; over a few hundred tokens
+  the router visits almost every expert, so a pool smaller than the routed
+  set re-reads it forever. The large pool is not over-provisioned -- it is
+  the only size that converges.
+
+  The useful consequence: after the first pass those bytes are in the file
+  mapping already, and the pool is a SECOND copy of them. Removing that copy
+  on CPU (weights_in_place() is already true for this backend) is the next
+  item, not growing the pool.
+
+3. WHERE THE GLM CPU TIME IS NOW (242-token prefill, --max-tokens 8)
+    gemm_q4k_i8_rN  3.32 s  46.0%  194.3 GMAC/s  (int8 roofline 1634)
+    mla_attn        1.36 s  18.9%   84.9 GMAC/s  (f32 roofline 893)
+    gemm_q4k_i8_r1  1.32 s  18.3%   17.9 GMAC/s
+  llama.cpp CPU reference on this file: pp256 55.06, tg8 14.74. The gap is
+  the expert stream: rN reads 1.77 MiB per op and r1 moves the whole active
+  set every token, both well below the host's streaming rate.

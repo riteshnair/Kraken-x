@@ -488,3 +488,22 @@ decode, inside the host's noise band. Trace: docs/traces/mla-batch-2026-12-11.lo
 Reference on the same file, llama.cpp CPU: pp256 55.06, tg8 14.74. The next
 gap is not MLA -- it is the expert materialization: gemm_q4k_i8_r1 moves
 1.77 MiB per 259-311 us (5.7-6.8 GB/s) and is the whole decode step.
+
+### Expert pool cells never take the Q4_K repack
+
+The repack cache is keyed on the weight pointer. Dense weights keep one address
+for the run, so the repack amortises (1.5B Q4_K: 3.89 -> 2.33 s). Expert weights
+live in recycled pool cells, so a pointer-keyed entry is both stale (nothing
+invalidated `rp_`) and paid on every use. Measured on GLM-4.7-Flash CPU:
+`gemm_q4k_i8_rN` 1196.7 us/op at 122.0 GMAC/s with the repack, 790.1 us/op at
+184.6 without; `gemm_q4k_i8_r1` 258.9 -> 155.7 us. End to end, 242-token
+prompt, three runs: prefill 22.0 -> **25.2** tok/s median, decode 5.9 -> **7.0**.
+CpuBackend now tracks its pool cells exactly and refuses them in
+`gemm_q4k_repack`; dense matrices keep the repack. Suite 8323/8323.
+
+Pool sizing was also measured (2/4/8/16 GiB x 32 and 160 decode tokens):
+prefill does not care, decode scales with the pool because the 160-token reuse
+window touches ~70% of the routed set (2138 experts, ~11.3 GiB). Active+20% is a
+per-token property, not a per-window one; 16 GiB is the size that converges, and
+the copy it makes from the mapping is the next thing to remove. Trace:
+docs/traces/expert-repack-pool-2026-12-11.log.

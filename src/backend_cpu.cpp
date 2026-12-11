@@ -21,7 +21,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <unordered_map> // FLT_MAX bounding the SIMT/CPU rsqrt and the clamp paths
+#include <unordered_map>
+#include <unordered_set> // FLT_MAX bounding the SIMT/CPU rsqrt and the clamp paths
 #include <cmath>
 #include <cstdlib>
 #include <utility>
@@ -810,6 +811,7 @@ public:
             for (void *p : entry.second) host_free(p);
         pool_free_.clear();
         pool_free_bytes_ = 0;
+        pool_cells_.clear();
         {
             std::lock_guard<std::mutex> g(read_mu_);
             source_readers_.clear();
@@ -1024,6 +1026,11 @@ public:
     }
     mutable std::mutex pool_mu_;
     std::unordered_map<size_t, std::vector<void *>> pool_free_;
+    // Every cell this pool owns, live or free. A cell's bytes belong to whichever
+    // expert the cache last copied in, so a cache keyed on the POINTER (the Q4_K
+    // repack below) can never be right about one. Kept exact rather than
+    // inferred from an address range.
+    std::unordered_set<const void *> pool_cells_;
     size_t pool_free_bytes_ = 0, pool_reuse_ = 0, pool_alloc_ = 0, pool_free_n_ = 0,
            pool_drop_ = 0;
     std::atomic<size_t> pool_budget_{0};
@@ -1082,6 +1089,16 @@ public:
         if (!on || npu_ || rows <= 0 || n_out < 8 || n_in <= 0 ||
             (n_in % 256) != 0)
             return false;
+        // NEVER repack a pooled cell. The cache is keyed on the pointer, and a
+        // cell is recycled for a different expert of the same shape, so the
+        // entry is both stale (the repack would multiply by another expert's
+        // weights) and unamortised (an expert matrix is used by one prefill
+        // chunk, then the next expert overwrites the cell). Measured on
+        // GLM-4.7-Flash CPU: repack on 1196.7 us/op at 122.0 GMAC/s, off
+        // 790.1 us/op at 184.6 for the rN row, and 258.9 -> 155.7 us for the
+        // r1 row. Dense matrices keep the repack: the 1.5B Q4_K measured
+        // 3.89 -> 2.33 s on it, because that pointer is the same every call.
+        if (is_pool_cell(w)) return false;
         // The matrix is the same for every call in a layer, so the last lookup
         // is cached per thread and the map's mutex is only taken on a miss.
         struct LastRp {
@@ -1315,6 +1332,7 @@ public:
         void *p = host_alloc(bytes);
         std::lock_guard<std::mutex> g(pool_mu_);
         ++pool_alloc_;
+        pool_cells_.insert(p);
         return p;
     }
 
@@ -1329,9 +1347,18 @@ public:
                 return;
             }
             ++pool_drop_;
+            pool_cells_.erase(p);
         }
         npu_flush_();
         host_free(p);
+    }
+
+    // Is this pointer a cell of the expert slot pool? Used by the Q4_K repack
+    // cache, whose key is the pointer: a pooled cell changes expert underneath
+    // it, so it can be neither cached nor trusted.
+    bool is_pool_cell(const void *p) const {
+        std::lock_guard<std::mutex> g(pool_mu_);
+        return pool_cells_.count(p) != 0;
     }
 
     void set_expert_pool_budget(size_t bytes) override {
