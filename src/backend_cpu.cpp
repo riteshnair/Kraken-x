@@ -1626,9 +1626,6 @@ public:
             if (!outm || !wm || n_cols <= 0) continue;
             f32 *of = static_cast<f32 *>(outm);
             const u8 *wb = static_cast<const u8 *>(wm);
-            if (twt == DType::Q4_K &&
-                gemm_q4k_repack(of, xf, wb, n_cols, n_in, rows))
-                continue;
 
             const size_t row_bytes = dtype_row_bytes(twt, n_in);
             const double flops = 2.0 * static_cast<double>(rows) *
@@ -1637,6 +1634,11 @@ public:
                           static_cast<double>(rows) * static_cast<double>(n_cols) *
                               static_cast<double>(n_in),
                           isa_peak_gmacs(true));
+            // After the timer: the repacked GEMM is part of the component and
+            // must be attributed to it (the first call also builds the copy).
+            if (twt == DType::Q4_K &&
+                gemm_q4k_repack(of, xf, wb, n_cols, n_in, rows))
+                continue;
 
             auto dot8 = [&](const u8 *wr, i64 r, i64 o) {
                 if (kscale)
