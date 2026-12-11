@@ -445,3 +445,18 @@ was replaced with a plain member.
 Prefill hash unchanged (`1aeb9c7445acbd35`), suite 8,323/8,323. Against
 llama's 277.32 that is **1.22x behind**; the isolated q4_Kx8 gate remains
 891.6 GFLOP/s and a single `gemm()` 904.3, so the in-model gap is now ~8%.
+
+### The last 8% of the Q4_K gap is not call overhead
+
+Measured directly: the x4 activation build is **0.118 ms** for 512x1536
+(128 groups x 6 blocks). At 168 Q4_K calls per prefill that is **19.8 ms**,
+1.5% of the 1.30 s Q4_K component. With the scratch and last-key cache in
+place (`6a3208d`), the in-model Q4_K is 803 GFLOP/s against the isolated
+891.6 (gate) / 904.3 (single gemm); the difference is streamed-weight and
+cache state between layers, not removable per-call work.
+
+Best verified arm remains `--cpu-wide` at 227.8 tok/s median (227.2-228.6,
+quiet five-run) and 27.9 decode; exact `--cpu` 224.1. The later raw runs on
+the same binary fluctuated 202-226 prefill / 20.8-27.0 decode as the host got
+noisy, so the quiet medians are the reference. Against llama 277.32/33.47 the
+target is still not met.

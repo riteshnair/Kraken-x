@@ -232,6 +232,23 @@ static int bench_q4kx8() {
             return 1;
         }
     }
+    // Cost of the per-call x4 activation build at the 505-row prefill shape.
+    {
+        std::vector<float> big(static_cast<size_t>(512) * n_in);
+        for (auto &v : big) v = dist(rng);
+        std::vector<uint8_t> o4(static_cast<size_t>(128 * nblocks) * 1168);
+        double best = 1e9;
+        for (int rep = 0; rep < 5; rep++) {
+            const double t0 = now_s();
+            for (int g = 0; g < 128; g++)
+                quantize_q8_Kx4(
+                    big.data() + static_cast<size_t>(g) * 4 * n_in, n_in,
+                    o4.data() + static_cast<size_t>(g) * nblocks * 1168);
+            const double t1 = now_s();
+            best = std::min(best, t1 - t0);
+        }
+        std::printf("x4 build 512x1536: %.3f ms\n", best * 1e3);
+    }
     if (worst > 2e-5) {
         std::printf("FAIL: q4_Kx8 kernel does not reproduce the dequantized dot\n");
         return 1;

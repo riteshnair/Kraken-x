@@ -1,0 +1,10 @@
+Per-call x4 build, 512 rows x 1536 (128 groups x 6 blocks): 0.118 ms
+168 Q4_K calls per 505-token prefill -> 19.8 ms total (1.5% of the 1.30 s
+Q4_K component). The remaining in-model gap (Q4_K 803 GFLOP/s vs isolated
+891.6-904.3) is therefore not the allocation/build; it is streamed-weight /
+cache state between layers.
+
+Best verified arm: --cpu-wide 227.8 tok/s median (227.2-228.6, quiet 5-run),
+decode 27.9; exact --cpu 224.1. llama.cpp CPU pp512 277.32 / tg32 33.47.
+Host note: after the long session the box is noisy (raw runs 202-226 prefill,
+20.8-27.0 decode), so the quiet 5-run medians above are the reference.
