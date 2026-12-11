@@ -429,10 +429,45 @@ static int bench_tile() {
                     dt / iters * 1e9,
                     16.0 * n_in / (dt / iters) / 1e9);
     };
+    // Wider-dot question: ROWS=8/16/32 with 32 activation rows available. The
+    // register budget is the thing under test: sum[ROWS] + qv[8] + ss[8] must
+    // fit 16 YMM registers, and it does not at ROWS=16, so if wider helped the
+    // per-MAC time would fall from x8 to x32. It is reported per MAC, not per
+    // call, because the tiles cover different row counts.
+    std::vector<int8_t> xq32(static_cast<size_t>(32) * n_in);
+    std::vector<float> dx32(static_cast<size_t>(32) * nblocks);
+    std::vector<int16_t> bs32(static_cast<size_t>(32) * nblocks * 8);
+    for (int r = 0; r < 32; r++) {
+        const f32 *src = xf.data() + static_cast<size_t>(r % 16) * n_in;
+        quantize_q8_row_k(src, n_in, xq32.data() + static_cast<size_t>(r) * n_in,
+                          dx32.data() + static_cast<size_t>(r) * nblocks,
+                          bs32.data() + static_cast<size_t>(r) * nblocks * 8);
+    }
+    auto run_rows = [&](int tr, const std::function<void()> &fn) {
+        const double t0 = now_s();
+        for (int i = 0; i < iters; i++) fn();
+        const double dt = now_s() - t0;
+        sink += out[0];
+        std::printf("  x%-2d rows            %8.2f ns/call %6.1f GMAC/s/tile\n",
+                    tr, dt / iters * 1e9,
+                    static_cast<double>(tr) * n_in / (dt / iters) / 1e9);
+    };
     std::printf("one 16-row Q4_K tile, n=%d, %d blocks (sink %.3g)\n", n_in,
                 nblocks, sink);
     run("shipped x16", [&] {
         dot_q4_K_q8_k_x16(w.data(), xq.data(), dx.data(), bs.data(), n_in,
+                          n_in, nblocks, nblocks * 8, out.data(), 1);
+    });
+    run_rows(8, [&] {
+        dot_q4_K_q8_k_x8(w.data(), xq32.data(), dx32.data(), bs32.data(), n_in,
+                         n_in, nblocks, nblocks * 8, out.data(), 1);
+    });
+    run_rows(16, [&] {
+        dot_q4_K_q8_k_x16(w.data(), xq32.data(), dx32.data(), bs32.data(), n_in,
+                          n_in, nblocks, nblocks * 8, out.data(), 1);
+    });
+    run_rows(32, [&] {
+        dot_q4_K_q8_k_x32(w.data(), xq32.data(), dx32.data(), bs32.data(), n_in,
                           n_in, nblocks, nblocks * 8, out.data(), 1);
     });
     run("local full", [&] {

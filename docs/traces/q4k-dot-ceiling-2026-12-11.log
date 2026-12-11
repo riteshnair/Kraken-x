@@ -1,0 +1,46 @@
+Q4_K tile: the dot is at the AVX2 issue ceiling; wider loses -- 2026-12-11
+
+Microbench: KRK_BENCH_TILE=1, one weight row x N activation rows, n=2048,
+8 blocks, 300000 iterations, single thread.
+
+  variant            ns/call    GMAC/s    note
+  x8  rows            216.39     75.7      cargo-cult narrower
+  x16 rows            411.80     79.6      what the GEMM uses (best/MAC)
+  x32 rows            957.44     68.4      spills: sum[32] + qv[8] + ss[8]
+                                             cannot fit 16 YMM registers
+
+  shipped x16         429.37     76.3
+  neither (epilogue
+  removed)            309.92    105.7
+
+A WIDER DOT IS OUT. x16 is the per-MAC optimum and x32 loses 14%; the tile
+already is the best width.
+
+The 105.7 GMAC/s of the stripped dot is the AVX2 ceiling, not a slack number:
+one 32-byte load + maddubs + madd + add is 4 instructions per 32 MAC = 8
+MAC/instruction, and 4 IPC x 3.5 GHz x 8 = 112 GMAC/s. The kernel sits at 94%
+of that. This CPU (Zen3, Ryzen 5 5600X) has no VNNI, so there is no wider
+integer dot to reach for: vpdpbusd would double the MACs/instruction and it
+does not exist here. The only remaining tile lever would be hand assembly
+against the same 4-instruction sequence, which cannot beat the issue bound.
+
+PARALLELISM IS REAL, AND THAT MOVES THE TARGET
+
+  threads=1: rN 2318.2 us/op   63.3 GMAC/s
+  threads=8: rN  612.1 us/op  239.7 GMAC/s     3.8x, 47% efficiency
+
+So the expert GEMM is not serial; it scales 3.8x. At 239.7 GMAC/s it is above
+llama's implied GEMM throughput on the same file (55.06 tok/s over ~2.67
+GMAC/token prefill is ~147 GMAC/s of GEMM if all its time were GEMM). The
+remaining prefill gap is therefore NOT the expert kernel:
+
+  8.4 s prefill   = rN 2.7 s + MLA 1.3 s + copy ~3.4 s + other ~1.0 s
+  4.4 s llama     = single pass, no copy, cheaper MLA
+
+The copy and the GEMM are both ~3 GB/s and run one after the other. llama reads
+the bytes once inside the GEMM; we copy (3.4 s) and then GEMM from L3 (2.7 s).
+Overlapping those two -- double-buffer expert i+1's copy under expert i's GEMM
+-- would give max(3.4, 2.7) instead of the sum, i.e. ~1.2 s off prefill. That
+is the next change, and it is worth more than any further tile work.
+
+Suite unchanged this step (bench tool only): 8323/8323 at 555c4ac.

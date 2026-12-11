@@ -669,3 +669,20 @@ is recorded as inconclusive: 29.8 / 30.9 / 31.1 prefill and 8.0 / 7.6 / 8.1
 decode on a host whose own re-runs of one binary span 28-35 tok/s today, so it
 cannot resolve 5%. The dot itself is now 73% of the tile. Trace:
 docs/traces/q4k-tile-budget-2026-12-11.log.
+
+### The Q4_K dot is at the AVX2 issue ceiling; the copy/GEMM overlap is the target
+
+Wider-dot question answered with the committed microbench: x16 is the per-MAC
+optimum (79.6 GMAC/s), x8 is 75.7, and **x32 is 68.4** -- sum[32] + qv[8] +
+ss[8] spills the 16 YMM registers. The stripped dot runs at 105.7 GMAC/s, which
+is 94% of the AVX2 issue bound (4 instructions per 32 MAC = 8 MAC/instruction
+at 4 IPC x 3.5 GHz). Zen3 has no VNNI, so there is no wider integer dot to
+reach for. The tile has no meaningful headroom left.
+
+Parallelism measured instead: rN is 2318.2 us/op at 1 thread and **612.1 at 8
+(3.8x, 47%)**, i.e. the GEMM does scale and at 239.7 GMAC/s is above llama's
+implied GEMM rate. So the remaining prefill gap is the un-overlapped copy: the
+8.4 s is rN 2.7 + MLA 1.3 + copy ~3.4 + other ~1.0, while llama reads the bytes
+once inside the GEMM. Double-buffering expert i+1's copy under expert i's GEMM
+turns the sum into the max (~1.2 s off). That is the next change. Trace:
+docs/traces/q4k-dot-ceiling-2026-12-11.log.
