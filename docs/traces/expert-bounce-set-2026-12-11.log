@@ -1,0 +1,41 @@
+Expert pool as a small recycled bounce set -- measured 2026-12-11
+
+Hypothesis: the untracked ~3 s of GLM-4.7-Flash CPU prefill is the pool fill
+copying 10.6 GiB into fresh cells (destination first-touch), and a small
+recycled cell set kept hot would remove it.
+
+Method: prefill-only (--max-tokens 1), 242-token prompt, vary only the pool.
+The pool recycles cells by size class once it is full, so 128 MiB is exactly
+the "small recycled bounce set" arm.
+
+  pool MiB   prefill tok/s   COLD misses   resident slots
+    128          28.7           2068            21
+    256          27.5           2068            43
+    512          27.8           2068            87
+   1024          28.6           2067           175
+   2048          26.6           2045           355
+  15993 (auto)   27.9           1899          1899
+
+Warmth check, interleaved repeats:
+  pool 128, run 1/2/3: 27.4 / 30.3 / 28.8
+  pool auto, run 1/2:  26.7 / 25.7
+
+CONCLUSION: refuted. Recycling the destinations does not remove the cost --
+128 MiB with 2068 cold misses (every acquire a fresh copy) is the same speed as
+the 16 GiB pool with 1899 resident slots. The copy is not destination-fault
+bound, and a small pool is not evicting the file: the repeat gain is ~10%
+(best observed 30.3 tok/s) and does not grow with warmth beyond that.
+
+Where the time actually is, at 28.8 tok/s (8.4 s):
+  gemm_q4k_i8_rN   3.0 s   1.77 MiB read per op at 681 us -> 2.6 GB/s
+                           and 215 GMAC/s (13% of the 1634 int8 roofline)
+  expert copy     ~2.6 s   10.6 GiB from the mapping
+  mla_attn         1.2 s
+  q6k/silu/f16     1.0 s
+  r1 + sampler     0.3 s
+Both halves of the expert path run at ~3 GB/s. llama.cpp reads the same routed
+set once and finishes the whole prefill in 4.65 s; we read it twice (copy +
+GEMM) at the same rate, so the two-pass shape -- not the copy destination -- is
+the 2x. The mapped arm already proved a single pass is possible, but its GEMM
+reads ran at 1.4 GB/s, so it lost the gain. The remaining fix is therefore the
+GEMM's own rate at ~15 rows per expert (215 GMAC/s), not the fill.

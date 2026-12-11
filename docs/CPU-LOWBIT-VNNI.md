@@ -557,3 +557,21 @@ reduction, not cache traffic (the head-blocked restructure measured neutral
 and was reverted). Suite 8323/8323 with the instrumentation in (it compiles
 out when KRK_KPROF is off). Trace:
 docs/traces/mla-substep-split-2026-12-11.log.
+
+### The expert pool as a recycled bounce set: refuted, and the two-pass shape named
+
+The ~3 s untracked prefill was tested against the hypothesis that the pool fill
+is destination-first-touch bound. Prefill-only across pool sizes: 128 MiB 28.7,
+256 27.5, 512 27.8, 1024 28.6, 2048 26.6, auto 27.9 tok/s -- the recycled
+128 MiB arm makes 2068 cold copies (every acquire) and is the same speed as the
+16 GiB pool. Repeating at 128 MiB warms to 30.3 at best. So the copy is not
+destination-fault bound and the pool is not evicting the file.
+
+With the fill ruled out, the two expert halves are each ~3 GB/s: the GEMM reads
+1.77 MiB per op in 681 us (2.6 GB/s, 215 GMAC/s = 13% of the int8 roofline at
+~15 rows per expert) and the fill streamed 10.6 GiB at about the same rate.
+llama.cpp reads the routed set ONCE and finishes in 4.65 s; we read it twice at
+the same rate, which is the 2x. A single pass is already possible (the mapped
+arm) but its GEMM read at 1.4 GB/s, losing the gain -- so the next target is the
+GEMM's rate at 15 rows, not the fill. Trace:
+docs/traces/expert-bounce-set-2026-12-11.log.
