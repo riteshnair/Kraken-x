@@ -1,0 +1,43 @@
+Same-layer prefetch: exists, works on a tiny prompt, loses at 242 -- 2026-12-11
+
+FINDING: the same-layer prefetch is ALREADY IMPLEMENTED. engine.cpp
+12808-12840 builds `ahead_ids_` from this layer's `moe_sel_` (skipping experts
+already in WARM), dedups it, and calls `prefetch_warm_next` before the expert
+loop. The loop then calls `take_prefetched` + `acquire_inplace` per expert
+(engine.cpp ~13181). So there is no call to add; the question is why it does not
+serve the experts.
+
+Measured, with a tier the worker can hold:
+
+  prompt     WARM/pin   prefill              decode    in-place hits
+  6 tokens   0 (default) 1988.0 ms (3.0 tok/s)   --       0
+  6 tokens   512 MiB     1701.8 ms (3.5 tok/s)   --      69 (7.4%)
+  242 tokens 0 (default) 6.87 s (34.9 tok/s)     8.8      0
+  242 tokens 512 MiB     9.10-9.18 s (26.4-26.6) 7.6-7.9  78-95 (2.3-2.8%)
+
+  (the 16 GiB arm measured earlier is the same story at 25.4 tok/s)
+
+So the prefetch helps a 6-token prompt by 14% and REGRESSES a 242-token one by
+24%. The stats say why: `in place` is 2.8% on the 242 arm, so 97% of experts
+still take the copying path -- and with WARM enabled that path now copies into
+WARM and then into a pool cell, which is the double copy the previous trace
+found.
+
+WHY THE WORKER MISSES. One expert is 6.1 MB; at the measured 7 GB/s page-cache
+rate that is ~870 us on the worker. The main thread consumes an expert's three
+GEMMs in ~1.74 ms, so in steady state the worker *should* stay ahead. What it
+cannot do is cover the FIRST experts of every layer: it starts when the layer
+routes, and expert 0 is wanted immediately. `take_prefetched` only waits when
+that exact expert is in flight (`pf_at_expert_ == expert`); an expert the worker
+has not reached returns false, the loop falls through to `acquire`, and the cold
+path copies (twice, with WARM on). 47 layers x ~3 uncovered experts x 6.1 MB is
+the regression.
+
+NEXT (specific): either (a) have `take_prefetched` wait for any pending earlier
+expert of the same layer instead of only the exact one, so the loop is ordered
+behind the worker rather than racing it, or (b) issue the prefetch ids in the
+loop's own consumption order and make the first expert of a layer synchronous.
+(a) is a one-condition change in take_prefetched; the order is preserved because
+the loop already consumes ascending ids and the worker fills in the same order.
+
+Suite unchanged (flags only): 8323/8323 at 555c4ac.

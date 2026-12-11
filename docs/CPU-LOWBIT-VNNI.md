@@ -720,3 +720,18 @@ each acquire; it just never has anything to take. Not landed this turn -- the
 routed-id list construction in the prefill path needs its own build+suite+measure
 cycle. The flag experiment is recorded so it is not repeated. Trace:
 docs/traces/overlap-flag-test-2026-12-11.log.
+
+### Same-layer prefetch: already implemented, 14% win at 6 tokens, 24% loss at 242
+
+The prefetch is **not missing code**: engine.cpp 12808-12840 builds the
+current layer's routed ids and calls `prefetch_warm_next` before the loop, and
+the loop calls `take_prefetched`/`acquire_inplace`. Measured with a 512 MiB
+pinned tier (the 16 GiB one is the same story at 25.4): **6 tokens 1988 -> 1702
+ms (+14%), in place 7.4%; 242 tokens 6.87 -> 9.10 s (-24%), in place only 2.8%**.
+With WARM on and an in-place miss, the cold path copies into WARM *and* into a
+pool cell, so the 97% that miss pay twice. The worker cannot cover the first
+experts of each layer: one expert's copy is ~870 us against ~1.74 ms of GEMM, so
+steady state is fine but the layer's head is not. Next: make `take_prefetched`
+wait for any pending earlier expert of the same layer (one condition; the loop
+already consumes ascending ids in the worker's fill order). Trace:
+docs/traces/same-layer-prefetch-2026-12-11.log.
